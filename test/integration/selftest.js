@@ -265,6 +265,14 @@ async function run() {
   locked.name = "Locked review";
   await locked.saveTx();
   await A.saveReview(libraryID, Core.normalizeConfig(Core.defaultConfig({ name: "Locked", code: "lk", collectionKey: locked.key })), null, null);
+  // records directly in the collection, which has no subcollections: they start as "(unassigned)"
+  for (const t of ["Loose record one", "Loose record two"]) {
+    const it = new Zotero.Item("journalArticle");
+    it.libraryID = libraryID;
+    it.setField("title", t);
+    it.setCollections([locked.id]);
+    await it.saveTx();
+  }
   const lw = Zotero.PrismaPipeline.openReview(win, libraryID, locked.key);
   await waitFor(() => lw.document && lw.document.readyState === "complete" && lw.document.querySelector("#steps .step"), 15000, "locked window");
   await Zotero.Promise.delay(300);
@@ -272,8 +280,24 @@ async function run() {
   lw.document.querySelector('#steps button[data-tab="ta"]').click();
   await Zotero.Promise.delay(300);
   ok("title/abstract step is locked until registration", !!lw.document.querySelector(".locked-view") && lw.document.querySelector('#steps button[data-tab="ta"]').classList.contains("locked"));
+
+  // the loose records stay "(unassigned)" until the collection is treated as one search; after that
+  // no stale "(unassigned)" row may remain
+  const sourceRows = () => [...lw.document.querySelectorAll("table.data tbody tr")].map((tr) => tr.querySelector("td").textContent);
+  lw.document.querySelector('#steps button[data-tab="sources"]').click();
+  await waitFor(() => sourceRows().some((n) => n.startsWith("(unassigned)")), 8000, "unassigned row");
+  const oneSearch = [...lw.document.querySelectorAll("button")].find((b) => /one search/i.test(b.textContent));
+  ok("loose records offer 'Treat collection as one search'", !!oneSearch);
+  if (oneSearch) {
+    oneSearch.click();
+    await waitFor(() => sourceRows().some((n) => n.startsWith("Database search")), 8000, "single source row");
+    await Zotero.Promise.delay(300);
+    ok("no stale '(unassigned)' source row after switching to one search", !sourceRows().some((n) => n.startsWith("(unassigned)")), sourceRows());
+  }
   lw.close();
   await Zotero.Promise.delay(300);
+  const lockedSaved = (await A.findReview(libraryID, locked.key)).review;
+  ok("saved source list drops the placeholder", lockedSaved && !(Core.UNASSIGNED in lockedSaved.config.sources) && "Database search" in lockedSaved.config.sources, lockedSaved && lockedSaved.config.sources);
   const finalNote = (await A.findReview(libraryID, root.key)).review;
   ok("note summary saved on window close", finalNote && /Studies included: 1/.test(finalNote.note.getNote()), finalNote && finalNote.note.getNote().slice(0, 600));
 

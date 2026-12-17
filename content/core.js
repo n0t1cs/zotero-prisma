@@ -454,6 +454,40 @@
   }
 
   /**
+   * Keep config.sources in step with the records: add an entry for every source a record has, and
+   * drop the "(unassigned)" placeholder once no record falls under it (e.g. after "treat the
+   * collection as one search"). If the placeholder carries a reported count, search date or search
+   * string and the records now sit in exactly one newly added source, those settings move to that
+   * source; if they cannot be placed, the placeholder stays so nothing typed is lost.
+   * Returns true if config.sources changed.
+   */
+  function syncSources(config, records) {
+    const sources = config.sources || (config.sources = {});
+    const added = [];
+    let unassigned = false;
+    for (const rec of records) {
+      for (const s of effectiveSources(rec)) {
+        if (s === UNASSIGNED) unassigned = true;
+        if (!sources[s]) {
+          sources[s] = { type: guessSourceType(s), reported: null, date: "", query: "" };
+          added.push(s);
+        }
+      }
+    }
+    let changed = added.length > 0;
+    const placeholder = sources[UNASSIGNED];
+    if (placeholder && !unassigned) {
+      const hasData = placeholder.reported != null || !!placeholder.date || !!placeholder.query;
+      if (hasData && added.length === 1) sources[added[0]] = Object.assign({}, placeholder);
+      if (!hasData || added.length === 1) {
+        delete sources[UNASSIGNED];
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  /**
    * Classify a record: origin 'main' (any database/register source) or 'other' (other methods only).
    */
   function classify(rec, config) {
@@ -824,7 +858,7 @@
     tagPrefix, isValidCode, slugCode, parseDecision, emptyDecision, tagEdits, columnStatus,
     normDOI, extractPMID, extractDOIFromExtra, normTitle, parseYear,
     findDuplicateGroups,
-    sourceType, guessSourceType, effectiveSources, classify, removedAs, inTAStage, inFTStage, computeFlow,
+    sourceType, guessSourceType, effectiveSources, syncSources, classify, removedAs, inTAStage, inFTStage, computeFlow,
     decisionsCSV, csvCell,
     escapeHTML, unescapeHTML, defaultConfig, normalizeConfig, renderReviewNote, parseReviewNote, flowSummaryLines,
   };

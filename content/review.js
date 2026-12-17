@@ -296,18 +296,9 @@ function scopeCollectionIDs() {
   return ids;
 }
 
-/** Make sure every source seen in the data has a config entry. Returns true if config changed. */
+/** Keep the source list in step with the records (see Core.syncSources). Returns true if config changed. */
 function syncSources() {
-  let changed = false;
-  for (const r of S.records) {
-    for (const s of Core.effectiveSources(r)) {
-      if (!S.config.sources[s]) {
-        S.config.sources[s] = { type: Core.guessSourceType(s), reported: null, date: "", query: "" };
-        changed = true;
-      }
-    }
-  }
-  return changed;
+  return Core.syncSources(S.config, S.records);
 }
 
 function recompute() {

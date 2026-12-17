@@ -21,6 +21,7 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 
 ### Fixed
 - After an update without a Zotero restart, the review window could render with the previous version's stylesheet (unstyled page, oversized icons). Each version now has its own chrome address; `test/integration/update.sh` covers it.
+- After "Treat collection as one search", the Sources table kept a stale "(unassigned)" row with 0 records. The placeholder is now dropped once no record falls under it; a count, date or search string typed on it moves to the new source.
 
 ## [0.1.0] - 2026-12-17
 

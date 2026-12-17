@@ -152,6 +152,43 @@ test("flow: src= override and unassigned", () => {
   assert.ok(f.warnings.some((w) => /no source/.test(w)));
 });
 
+test("sources: sync adds sources and drops the unassigned placeholder", () => {
+  const U = C.UNASSIGNED;
+  // records with no source keep the placeholder
+  const config = C.normalizeConfig({ code: "sr", name: "x", collectionKey: "K" });
+  assert.equal(C.syncSources(config, [rec(1, [], []), rec(2, [], [])]), true);
+  assert.deepEqual(Object.keys(config.sources), [U]);
+  assert.equal(C.syncSources(config, [rec(1, [], [])]), false, "no change on a second pass");
+
+  // "treat the collection as one search": the placeholder goes, the new source stays
+  assert.equal(C.syncSources(config, [rec(1, ["Scopus"], []), rec(2, ["Scopus"], [])]), true);
+  assert.deepEqual(Object.keys(config.sources), ["Scopus"]);
+
+  // a placeholder that was already stale (source added earlier) is dropped too
+  const stale = C.normalizeConfig({ code: "sr", name: "x", sources: { [U]: { type: "database" }, Scopus: { type: "database" } } });
+  assert.equal(C.syncSources(stale, [rec(1, ["Scopus"], [])]), true);
+  assert.deepEqual(Object.keys(stale.sources), ["Scopus"]);
+
+  // settings typed on the placeholder move to the one new source
+  const typed = C.normalizeConfig({ code: "sr", name: "x", sources: { [U]: { type: "database", reported: 53, date: "2026-11-02", query: "SPAD AND robot*" } } });
+  C.syncSources(typed, [rec(1, ["Database search"], [])]);
+  assert.deepEqual(Object.keys(typed.sources), ["Database search"]);
+  assert.equal(typed.sources["Database search"].reported, 53);
+  assert.equal(typed.sources["Database search"].query, "SPAD AND robot*");
+
+  // ... but stay put when they cannot be placed (several new sources)
+  const split = C.normalizeConfig({ code: "sr", name: "x", sources: { [U]: { type: "database", reported: 53 } } });
+  C.syncSources(split, [rec(1, ["PubMed"], []), rec(2, ["Scopus"], [])]);
+  assert.deepEqual(Object.keys(split.sources).sort(), [U, "PubMed", "Scopus"].sort());
+  assert.equal(split.sources[U].reported, 53);
+
+  // a src= override counts as a source
+  const over = C.normalizeConfig({ code: "sr", name: "x" });
+  C.syncSources(over, [rec(1, [], [P("sr", "src=Lab website")])]);
+  assert.deepEqual(Object.keys(over.sources), ["Lab website"]);
+  assert.equal(over.sources["Lab website"].type, "website");
+});
+
 test("guess source types", () => {
   assert.equal(C.guessSourceType("ClinicalTrials.gov"), "register");
   assert.equal(C.guessSourceType("Citation searching"), "citation");

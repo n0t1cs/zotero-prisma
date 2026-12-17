@@ -7,7 +7,7 @@ Runs a PRISMA 2020 systematic-review pipeline on a Zotero **collection** or a wh
 
 registered protocol (research questions, inclusion/exclusion criteria) → identification (counts per source) → deduplication → title/abstract screening → full-text retrieval and eligibility → PRISMA 2020 flow diagram (SVG/PNG) and exports. Every include and exclude cites the protocol criteria.
 
-Tested against Zotero 10.0.11: 16 unit tests, a 36-check integration test that runs inside a real, headless Zotero, and an update-without-restart test.
+Tested against Zotero 10.0.11: 17 unit tests, a 39-check integration test that runs inside a real, headless Zotero, and an update-without-restart test.
 
 ![Title/abstract screening: filters, record list, and the record with the criteria it cites](docs/screenshots/3-ta-screening.png)
 
