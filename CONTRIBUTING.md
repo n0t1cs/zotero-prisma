@@ -29,7 +29,15 @@ ZOTERO=/path/to/Zotero_linux-x86_64/zotero test/integration/run.sh
 
 Add `--xpi` to test the built package instead of the source folder. Point `ZOTERO` at the launcher inside the Zotero install folder, never at a wrapper that passes `-datadir`; the script refuses those so it cannot touch a real library.
 
-Two rules for UI changes:
+The update test installs an old and a new build into one running Zotero, as an automatic update does, and checks that the new window gets the new stylesheet:
+
+```bash
+ZOTERO=/path/to/Zotero_linux-x86_64/zotero test/integration/update.sh
+```
+
+Rules for UI changes:
+- Files in `content/` refer to each other by relative path (`review.css`, `icons/prisma.svg`), never by `chrome://` address. The chrome package name contains the version (`chrome://zotero-prisma-0-2-0/`), because Zotero keeps chrome stylesheets cached until it restarts and applies plugin updates without a restart. CI rejects a fixed `chrome://zotero-prisma/` address.
+- When you reinstall a build with the **same** version into a running Zotero, it still shows the cached CSS: restart Zotero, or bump the version.
 - No native `<select>`, date input or other native popup: in Zotero windows they open without a themed background. Use `dropdown`, `menuButton` and `modal` from `content/ui.js`. The integration test checks this.
 - Check both the dark and the light theme.
 

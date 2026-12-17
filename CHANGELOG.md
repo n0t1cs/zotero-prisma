@@ -19,6 +19,9 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 - Item context menu: include/exclude asks for a criterion; full-text entries no longer set the title/abstract decision.
 - Plugin ID is now `zotero-prisma@n0t1cs.github.io`. Uninstall a 0.1 build before installing.
 
+### Fixed
+- After an update without a Zotero restart, the review window could render with the previous version's stylesheet (unstyled page, oversized icons). Each version now has its own chrome address; `test/integration/update.sh` covers it.
+
 ## [0.1.0] - 2026-12-17
 
 ### Added

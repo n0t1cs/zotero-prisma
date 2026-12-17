@@ -27,6 +27,10 @@ jobs:
             if (!entry) throw new Error(`update.json has no entry for ${id} ${v}`);
             if (!entry.update_link.includes(`/v${v}/`)) throw new Error(`update_link does not point at tag v${v}`);
           '
+      - name: No fixed chrome address in window files
+        # The chrome package name carries the version (see bootstrap.js); content files must use relative paths.
+        run: |
+          if grep -rn "chrome://zotero-prisma" content/; then echo "Use a relative path instead"; exit 1; fi
       - name: Unit tests
         run: node --test test/core.test.js
       - name: Build

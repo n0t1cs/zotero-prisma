@@ -12,7 +12,7 @@ var reviewCache = new Map(); // libraryID -> { at, reviews: [{ config, note }] }
 
 const FTL = "zotero-prisma.ftl";
 const WINDOW_TYPE = "zotero:prisma-review";
-const REVIEW_URL = "chrome://zotero-prisma/content/review.xhtml";
+let REVIEW_URL = null; // set in startup(): the chrome package name carries the version
 
 function log(msg) {
   Zotero.debug(`[PRISMA] ${msg}`);
@@ -27,9 +27,14 @@ async function startup({ id, version, rootURI }) {
 
   const aomStartup = Components.classes["@mozilla.org/addons/addon-manager-startup;1"]
     .getService(Components.interfaces.amIAddonManagerStartup);
+  // One chrome package per version. Zotero caches chrome:// stylesheets by URL until it restarts, and
+  // plugin updates are applied without a restart: with a fixed package name, an updated plugin would
+  // render with the previous version's CSS. Content files use relative paths, never chrome://zotero-prisma.
+  const chromePackage = "zotero-prisma-" + version.toLowerCase().replace(/[^a-z0-9]+/g, "-");
   chromeHandle = aomStartup.registerChrome(Services.io.newURI(rootURI + "manifest.json"), [
-    ["content", "zotero-prisma", "content/"],
+    ["content", chromePackage, "content/"],
   ]);
+  REVIEW_URL = `chrome://${chromePackage}/content/review.xhtml`;
 
   Services.scriptloader.loadSubScript(rootURI + "content/core.js");
   Services.scriptloader.loadSubScript(rootURI + "content/adapter.js");

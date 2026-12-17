@@ -7,7 +7,7 @@ Runs a PRISMA 2020 systematic-review pipeline on a Zotero **collection** or a wh
 
 registered protocol (research questions, inclusion/exclusion criteria) → identification (counts per source) → deduplication → title/abstract screening → full-text retrieval and eligibility → PRISMA 2020 flow diagram (SVG/PNG) and exports. Every include and exclude cites the protocol criteria.
 
-Tested against Zotero 10.0.10: 16 unit tests, plus a 36-check integration test that runs inside a real, headless Zotero.
+Tested against Zotero 10.0.11: 16 unit tests, a 36-check integration test that runs inside a real, headless Zotero, and an update-without-restart test.
 
 ![Title/abstract screening: filters, record list, and the record with the criteria it cites](docs/screenshots/3-ta-screening.png)
 
@@ -103,6 +103,7 @@ If the plugin helped your review, cite it with the metadata in [CITATION.cff](CI
 ```
 node --test test/                          # unit tests (core logic, dedup, flow arithmetic, SVG)
 ZOTERO=/path/to/Zotero_linux-x86_64/zotero test/integration/run.sh [--xpi]
+ZOTERO=/path/to/Zotero_linux-x86_64/zotero test/integration/update.sh   # update without restart
 ```
 
 The integration runner starts Zotero headless with a throwaway profile and data directory, so your library is never touched. It refuses launchers that inject `-datadir`.
