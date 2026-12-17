@@ -115,6 +115,10 @@
       note: "PRISMA 2020 item 8 (selection process) and item 16b: cite reports that seem to meet the criteria but were excluded, and say why.",
       links: ["elaboration", "checklist"],
     },
+    extract: {
+      note: "PRISMA 2020 item 9 (data collection process) and item 10 (data items): list and define every outcome (10a) and every other variable (10b) you collect, and say how missing or unclear information was handled. Item 17 reports the characteristics of each included study.",
+      links: ["elaboration", "checklist"],
+    },
     report: {
       note: "PRISMA 2020 item 16a: report the results of the search and selection, ideally with this flow diagram. Check the whole report against the 27-item checklist.",
       links: ["flowDiagram", "checklist", "statement"],
@@ -1001,7 +1005,8 @@
 
     const complete = isRegistered(config) && !main.taUndecided && !main.taMaybe && !ftOpen
       && !ftExcludeNoReason && !reasonIssues.missing && !reasonIssues.unknown && !reasonIssues["wrong-kind"];
-    return { main, other, included, warnings, complete, reasonIssues, labels: labelSummary(records, config), totalRecords: records.length };
+    const extraction = config.extraction && config.extraction.fields.length ? extractionProgress(config, records) : null;
+    return { main, other, included, warnings, complete, reasonIssues, labels: labelSummary(records, config), extraction, totalRecords: records.length };
   }
 
   // ---------------------------------------------------------------- exports
@@ -1030,6 +1035,255 @@
       ].map(csvCell).join(","));
     }
     return lines.join("\r\n") + "\r\n";
+  }
+
+  // ---------------------------------------------------------------- data extraction
+
+  /** Field types of the data extraction form, in the order the form designer offers them. */
+  const EXTRACTION_TYPES = {
+    text: { label: "Text", hint: "Free text" },
+    number: { label: "Number", hint: "e.g. 12 or 3.5" },
+    date: { label: "Date", hint: "2024, 2024-05 or 2024-05-17" },
+    yesno: { label: "Yes / no", hint: "Yes or no" },
+    one: { label: "Pick one", hint: "One option from a list", options: true },
+    many: { label: "Pick several", hint: "Any number of options from a list", options: true },
+  };
+  const FIELD_ID = /^D\d+$/;
+  const MAX_FIELD_NAME = 120;
+
+  function emptyExtraction() {
+    return { fields: [], values: {}, done: {}, seq: 0 };
+  }
+
+  /** Option lists: one line each, no empties, no case-insensitive duplicates. */
+  function cleanOptions(list) {
+    const out = [];
+    for (const x of Array.isArray(list) ? list : []) {
+      const v = cleanValue(x).slice(0, MAX_FIELD_NAME);
+      if (v && !out.some((o) => o.toLowerCase() === v.toLowerCase())) out.push(v);
+    }
+    return out;
+  }
+
+  function normalizeField(f) {
+    if (!f || typeof f !== "object" || !FIELD_ID.test(f.id) || !EXTRACTION_TYPES[f.type]) return null;
+    return {
+      id: f.id,
+      name: cleanValue(f.name).slice(0, MAX_FIELD_NAME),
+      type: f.type,
+      options: EXTRACTION_TYPES[f.type].options ? cleanOptions(f.options) : [],
+      help: cleanValue(f.help).slice(0, 300),
+    };
+  }
+
+  const storable = (v) => typeof v === "string" || typeof v === "boolean" || Number.isFinite(v)
+    || (Array.isArray(v) && v.every((x) => typeof x === "string"));
+
+  function normalizeExtraction(x) {
+    const out = emptyExtraction();
+    if (!x || typeof x !== "object") return out;
+    for (const f of Array.isArray(x.fields) ? x.fields : []) {
+      const n = normalizeField(f);
+      if (n && !out.fields.some((g) => g.id === n.id)) out.fields.push(n);
+    }
+    if (x.values && typeof x.values === "object") {
+      for (const [key, vals] of Object.entries(x.values)) {
+        if (!vals || typeof vals !== "object") continue;
+        const clean = {};
+        for (const [id, v] of Object.entries(vals)) if (FIELD_ID.test(id) && storable(v)) clean[id] = v;
+        if (Object.keys(clean).length) out.values[key] = clean;
+      }
+    }
+    if (x.done && typeof x.done === "object") {
+      for (const [key, at] of Object.entries(x.done)) if (typeof at === "string" && at) out.done[key] = at;
+    }
+    const top = Math.max(0, ...out.fields.map((f) => Number(f.id.slice(1))));
+    out.seq = Math.max(Number.isInteger(x.seq) ? x.seq : 0, top);
+    return out;
+  }
+
+  /** A new field with the next unused ID (IDs of deleted fields are not reused). */
+  function addField(ex, type, name) {
+    ex.seq = Math.max(ex.seq || 0, ...ex.fields.map((f) => Number(f.id.slice(1)))) + 1;
+    const f = { id: `D${ex.seq}`, name: cleanValue(name).slice(0, MAX_FIELD_NAME), type, options: [], help: "" };
+    ex.fields.push(f);
+    return f;
+  }
+
+  /** Delete a field and every value recorded for it. Returns how many values went. */
+  function removeField(ex, id) {
+    ex.fields = ex.fields.filter((f) => f.id !== id);
+    let n = 0;
+    for (const [key, vals] of Object.entries(ex.values)) {
+      if (id in vals) {
+        delete vals[id];
+        n++;
+        if (!Object.keys(vals).length) delete ex.values[key];
+      }
+    }
+    return n;
+  }
+
+  function isFilled(v) {
+    if (v == null) return false;
+    if (Array.isArray(v)) return v.length > 0;
+    if (typeof v === "string") return v.trim() !== "";
+    return true;
+  }
+
+  /**
+   * What the user typed or picked, as the value to store: { value } (null clears the field) or
+   * { error } when it does not fit the field's type.
+   */
+  function parseFieldValue(field, raw) {
+    switch (field.type) {
+      case "text": {
+        const v = String(raw == null ? "" : raw).trim();
+        return { value: v || null };
+      }
+      case "number": {
+        const v = String(raw == null ? "" : raw).trim();
+        if (!v) return { value: null };
+        const n = Number(/^-?\d+,\d+$/.test(v) ? v.replace(",", ".") : v);
+        return Number.isFinite(n) ? { value: n } : { error: "Not a number. Use digits, with a dot or comma for decimals." };
+      }
+      case "date": {
+        const v = String(raw == null ? "" : raw).trim();
+        if (!v) return { value: null };
+        const m = /^(\d{4})(?:-(\d{2})(?:-(\d{2}))?)?$/.exec(v);
+        if (!m) return { error: "Use 2024, 2024-05 or 2024-05-17." };
+        const mo = m[2] ? Number(m[2]) : 1;
+        const d = m[3] ? Number(m[3]) : 1;
+        const dt = new Date(Date.UTC(Number(m[1]), mo - 1, d));
+        if (mo < 1 || mo > 12 || dt.getUTCMonth() !== mo - 1 || dt.getUTCDate() !== d) return { error: "Not a valid date." };
+        return { value: v };
+      }
+      case "yesno":
+        return { value: raw === true || raw === false ? raw : null };
+      case "one": {
+        const v = cleanValue(raw);
+        return { value: v || null };
+      }
+      case "many": {
+        const list = cleanOptions([].concat(raw == null ? [] : raw));
+        return { value: list.length ? list : null };
+      }
+      default:
+        return { error: "Unknown field type." };
+    }
+  }
+
+  /** A stored value as text (CSV, report). */
+  function formatFieldValue(field, v) {
+    if (!isFilled(v)) return "";
+    if (field.type === "yesno") return v ? "Yes" : "No";
+    return Array.isArray(v) ? v.join("; ") : String(v);
+  }
+
+  /** Values of a pick field that are no longer among its options (renamed or removed options). */
+  function strayOptions(field, v) {
+    if (!field.options.length || !isFilled(v)) return [];
+    const have = new Set(field.options.map((o) => o.toLowerCase()));
+    return [].concat(v).filter((x) => !have.has(String(x).toLowerCase()));
+  }
+
+  function extractionRows(config, records) {
+    return records.filter((r) => !removedAs(r.decision) && isIncludedReport(r, config));
+  }
+
+  /** Fields filled for one record. */
+  function filledFields(config, key) {
+    const vals = config.extraction.values[key] || {};
+    return config.extraction.fields.filter((f) => isFilled(vals[f.id])).length;
+  }
+
+  /** Included reports to extract from: done (marked by the reviewer), started, not started. */
+  function extractionProgress(config, records) {
+    const rows = extractionRows(config, records);
+    let done = 0;
+    let started = 0;
+    for (const r of rows) {
+      if (config.extraction.done[r.key]) done++;
+      else if (filledFields(config, r.key)) started++;
+    }
+    return { total: rows.length, done, started, todo: rows.length - done - started };
+  }
+
+  /** One row per included report, one column per field. */
+  function extractionCSV(rows, config) {
+    const ex = config.extraction;
+    const head = ["zotero_key", "study_id", "title", "authors", "year", "venue", "doi", "sources", "extraction_done",
+      ...ex.fields.map((f) => `${f.name || f.id} (${f.id})`)];
+    const lines = [head.map(csvCell).join(",")];
+    for (const r of rows) {
+      const vals = ex.values[r.key] || {};
+      lines.push([
+        r.key, r.decision.study || "", r.title, r.creators, r.year, r.venue, r.doi, effectiveSources(r).join("; "),
+        ex.done[r.key] ? "yes" : "no",
+        ...ex.fields.map((f) => formatFieldValue(f, vals[f.id])),
+      ].map(csvCell).join(","));
+    }
+    return lines.join("\r\n") + "\r\n";
+  }
+
+  // ---------------------------------------------------------------- analysis (report charts)
+
+  /** Included reports per publication year, oldest first, with empty years in between; plus reports without a year. */
+  function includedPerYear(config, records) {
+    const by = new Map();
+    let none = 0;
+    for (const r of extractionRows(config, records)) {
+      if (r.year) by.set(r.year, (by.get(r.year) || 0) + 1);
+      else none++;
+    }
+    const years = [...by.keys()].sort((a, b) => a - b);
+    const out = [];
+    if (years.length) for (let y = years[0]; y <= years[years.length - 1]; y++) out.push({ label: String(y), n: by.get(y) || 0 });
+    return { bars: out, none };
+  }
+
+  /**
+   * Per source: records identified there (as in the flow diagram) and included reports found there.
+   * A report found in two sources counts in both.
+   */
+  function includedPerSource(config, records, flow) {
+    const identified = new Map();
+    for (const e of [...flow.main.databases, ...flow.main.registers, ...flow.other.sources]) identified.set(e.name, e.n);
+    const included = new Map();
+    for (const r of extractionRows(config, records)) {
+      for (const src of effectiveSources(r)) included.set(src, (included.get(src) || 0) + 1);
+    }
+    return [...identified.entries()]
+      .map(([name, n]) => ({ name, identified: n, included: included.get(name) || 0 }))
+      .sort((a, b) => b.identified - a.identified || a.name.localeCompare(b.name));
+  }
+
+  /**
+   * For a yes/no, pick-one or pick-several field: included reports per answer (options largest first,
+   * yes before no), how many reports have it filled, and answers no longer among the options.
+   */
+  function fieldDistribution(field, config, records) {
+    const options = field.type === "yesno" ? ["Yes", "No"] : field.options;
+    const counts = options.map(() => 0);
+    let total = 0;
+    let filled = 0;
+    let stray = 0;
+    for (const r of extractionRows(config, records)) {
+      total++;
+      const v = (config.extraction.values[r.key] || {})[field.id];
+      if (!isFilled(v)) continue;
+      filled++;
+      const answers = field.type === "yesno" ? [v ? "Yes" : "No"] : [].concat(v);
+      for (const a of answers) {
+        const i = options.findIndex((o) => o.toLowerCase() === String(a).toLowerCase());
+        if (i >= 0) counts[i]++;
+        else stray++;
+      }
+    }
+    let bars = options.map((label, i) => ({ label, n: counts[i], i }));
+    if (field.type !== "yesno") bars.sort((a, b) => b.n - a.n || a.i - b.i);
+    bars = bars.map(({ label, n }) => ({ label, n }));
+    return { bars, total, filled, stray };
   }
 
   // ---------------------------------------------------------------- config note
@@ -1062,6 +1316,7 @@
       labels: [],
       merged: {},
       notDuplicates: [],
+      extraction: emptyExtraction(),
       created: now,
       modified: now,
     };
@@ -1106,6 +1361,7 @@
     out.notDuplicates = Array.isArray(c.notDuplicates)
       ? c.notDuplicates.filter((x) => Array.isArray(x) && x.length > 1).map((x) => x.map(String))
       : [];
+    out.extraction = normalizeExtraction(c.extraction);
     return out;
   }
 
@@ -1176,6 +1432,10 @@
         if (ls.included) parts.push(`<li>Answering no research question: ${ls.includedWithoutRQ} of ${ls.included}</li>`);
         parts.push("</ul>");
       }
+      const ex = flow.extraction;
+      if (ex) {
+        parts.push(`<h3>Data extraction</h3><p>${config.extraction.fields.length} fields · ${ex.done} of ${ex.total} included reports done, ${ex.started} started.</p>`);
+      }
     }
     parts.push("<p><i>Configuration (do not edit the block below):</i></p>");
     parts.push(`<pre>${escapeHTML(NOTE_MARKER + " " + JSON.stringify(config))}</pre>`);
@@ -1209,6 +1469,11 @@
     list("Inclusion criteria", p.include);
     list("Exclusion criteria", p.exclude);
     if ((config.labels || []).length) L.push("## Labels (not part of the registered protocol)", "", ...config.labels.map((x) => `- ${x}`), "");
+    const fields = (config.extraction && config.extraction.fields) || [];
+    if (fields.length) {
+      L.push("## Data extraction form (not part of the registered protocol)", "", ...fields.map((f) =>
+        `- **${f.id}** ${f.name || "(unnamed)"}: ${EXTRACTION_TYPES[f.type].label.toLowerCase()}${f.options.length ? ` (${f.options.join(" / ")})` : ""}${f.help ? `. ${f.help}` : ""}`), "");
+    }
     if (p.amendments.length) {
       L.push("## Amendments", "", ...p.amendments.map((a) => `- ${a.at.slice(0, 10)}: ${a.note}${a.changes.length ? ` (${a.changes.join(", ")})` : ""}`), "");
     }
@@ -1227,6 +1492,8 @@
     mergedSources, originsOf, syncMerged, recordMerge, countUncountedMerges,
     sourceType, guessSourceType, effectiveSources, syncSources, classify, removedAs, inTAStage, inFTStage, computeFlow,
     decisionsCSV, csvCell,
+    EXTRACTION_TYPES, emptyExtraction, cleanOptions, normalizeExtraction, addField, removeField, isFilled, parseFieldValue, formatFieldValue, strayOptions,
+    extractionRows, filledFields, extractionProgress, extractionCSV, includedPerYear, includedPerSource, fieldDistribution,
     escapeHTML, unescapeHTML, defaultConfig, normalizeConfig, renderReviewNote, parseReviewNote, flowSummaryLines,
   };
 });

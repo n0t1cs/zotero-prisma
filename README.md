@@ -5,9 +5,9 @@
 
 Runs a PRISMA 2020 systematic-review pipeline on a Zotero **collection** or a whole **library**:
 
-registered protocol (research questions, inclusion/exclusion criteria) → identification (counts per source) → deduplication → title/abstract screening → full-text retrieval and eligibility → PRISMA 2020 flow diagram (SVG/PNG) and exports. Every include and exclude cites the protocol criteria.
+registered protocol (research questions, inclusion/exclusion criteria) → identification (counts per source) → deduplication → title/abstract screening → full-text retrieval and eligibility → data extraction → PRISMA 2020 flow diagram (SVG/PNG), analysis charts and exports. Every include and exclude cites the protocol criteria.
 
-Tested against Zotero 10.0.11: 22 unit tests, a 72-check integration test that runs inside a real, headless Zotero, and an update-without-restart test.
+Tested against Zotero 10.0.11: 25 unit tests, an 86-check integration test that runs inside a real, headless Zotero, and an update-without-restart test.
 
 ![Title/abstract screening: filters, record list, and the record with the criteria it cites](docs/screenshots/3-ta-screening.png)
 
@@ -18,6 +18,7 @@ The review window opens maximized. Every step uses the full width: the main colu
 | ![Protocol step with research questions and criteria](docs/screenshots/1-protocol.png) | ![Include picker: tick the inclusion criteria the record meets](docs/screenshots/2-ta-include-reasons.png) |
 | ![PRISMA 2020 flow diagram and exports](docs/screenshots/5-report.png) | ![Sources step with a dropdown open](docs/screenshots/4-dropdown.png) |
 | ![Full text filtered by a label; the record shows which research questions it answers and its labels](docs/screenshots/6-labels.png) | ![Deduplication: groups found by Zotero's duplicate detection, ready to merge](docs/screenshots/7-dedup.png) |
+| ![Data extraction: the form for one included report, beside its abstract](docs/screenshots/8-extraction.png) | ![Report analysis: included reports per year, per source and per extraction answer](docs/screenshots/9-analysis.png) |
 
 <sub>Screenshots use fictional demo records.</sub>
 
@@ -52,7 +53,8 @@ Each direct subcollection is one **source**, and its name is the source name. De
 | 4 · Title/abstract | Locked until the protocol is registered. Three panes: filters (decision, criterion, source, keywords) · list · record. `I` / `E` (or `R`) open the criteria picker; `1–9` tick criteria, `Enter` confirms. `M` maybe, `U` undecided, `J`/`K` next/previous, `Ctrl+Z` undo |
 | 5 · Full text | Same, plus not retrieved (`N`), `O` opens the PDF in a separate reader window, *Find available PDFs*, and a *Study ID* that links several reports to one study |
 | Both screening steps | **Answers**: tick the research questions a record answers. **Labels**: tick topic labels, or type a new one (`L`, then `Enter`). The sidebar filters by research question, by "none marked yet" and by label |
-| 6 · PRISMA report | Live diagram, open items, included reports per research question and per label, exports: SVG/PNG, decision log CSV (criterion IDs and texts, research questions, labels), protocol Markdown, counts JSON, summary in the review note |
+| 6 · Data extraction | **Edit form**: fields with stable IDs (D1, D2…), each of type text, number, date, yes/no, pick one or pick several, with optional instructions. Then, for every report included at full text: the form beside the abstract and PDF, **Mark as done** (`D`), `J`/`K` next/previous, `O` opens the PDF. Export **Data extraction (CSV)**: one row per included report, one column per field |
+| 7 · PRISMA report | Live diagram, open items, included reports per research question and per label, **analysis charts** (included reports per year, included of identified per source, one chart per yes/no or pick field, each with a table view and SVG export), exports: SVG/PNG, decision log CSV (criterion IDs and texts, research questions, labels), data extraction CSV, protocol Markdown, counts JSON, summary in the review note |
 
 Other entry points:
 
@@ -60,7 +62,7 @@ Other entry points:
 - **Tools → PRISMA Review for Selected Collection…**
 - **Item tree column "PRISMA"**: right-click the column header to enable it. It shows `TA include`, `FT exclude`, `duplicate`, …
 
-`Ctrl+1…6` switches steps; `?` lists the shortcuts; `F5` reloads from Zotero.
+`Ctrl+1…7` switches steps; `?` lists the shortcuts; `F5` reloads from Zotero.
 
 The item context menu asks for the criterion (one, from a list) for include/exclude, and refuses screening decisions while the protocol is unregistered. Its full-text entries set only the full-text decision.
 
@@ -70,6 +72,7 @@ The item context menu asks for the criterion (one, from a list) for include/excl
 |---|---|---|
 | Per-item decisions | Tags `prisma:<code>:<field>` | They sync, you can filter on them in the tag selector and saved searches, they survive uninstalling the plugin, and one item can sit in several reviews |
 | Review config | A standalone note in the review collection (JSON block under `PRISMA-REVIEW-CONFIG v1`) plus a readable summary | It syncs with the library; don't edit the JSON block by hand |
+| Data extraction form and values | The same review note: the fields, then the values per item key and a "done" date | Kept with the review. Deleting a field deletes its values (the window asks first); a field's type is fixed once a report has a value |
 
 Tag fields: `dup`, `auto` (removed by automation tools), `removed` (removed for other reasons), `ta=include|exclude|maybe`, `ta-reason=IC1,IC3`, `ft=include|exclude|maybe|not-retrieved`, `ft-reason=EC2`, `study=…`, `src=…` (overrides an item's source), `rq=RQ1` and `label=…` (several per item allowed).
 
@@ -98,6 +101,7 @@ Editing tags by hand is supported, and the open review window picks the change u
 - English UI only. The Fluent file is used only for menu labels; window strings are hard-coded.
 - No native `<select>`/date popups: in Zotero's non-browser windows they open without a themed surface, so every dropdown, menu and dialog in the review window is drawn by `content/ui.js`.
 - The PNG is rasterised at 2×. For publication, use the SVG.
+- Data extraction is one reviewer's form: no second extractor, no comparison of two extractions, no risk-of-bias tool. Extraction values sit in the review note, so a very large form times many reports makes that note large.
 
 ## PRISMA documents
 
@@ -139,7 +143,7 @@ ZOTERO=/path/to/Zotero_linux-x86_64/zotero test/integration/update.sh   # update
 
 The integration runner starts Zotero headless with a throwaway profile and data directory, so your library is never touched. It refuses launchers that inject `-datadir`.
 
-Layout: `bootstrap.js` (lifecycle, menus, column), `content/core.js` (pure logic, shared by Node and Zotero), `content/adapter.js` (Zotero data access), `content/diagram.js` (SVG), `content/ui.js` (dropdowns, menus, dialogs, toasts, icons), `content/review.*` (window).
+Layout: `bootstrap.js` (lifecycle, menus, column), `content/core.js` (pure logic, shared by Node and Zotero), `content/adapter.js` (Zotero data access), `content/diagram.js` (flow diagram SVG), `content/charts.js` (report charts SVG), `content/ui.js` (dropdowns, menus, dialogs, toasts, icons), `content/review.*` (window).
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the test workflow and how releases are made.
 

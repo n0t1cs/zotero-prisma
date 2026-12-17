@@ -43,8 +43,8 @@ Rules for UI changes:
 
 ## Releases
 
-1. Bump `version` in `manifest.json`, add the version to `update.json` (its `update_link` must point at the new tag) and to `CHANGELOG.md`.
-2. Commit and push to `main`.
-3. Tag and push: `git tag v0.3.0 && git push origin v0.3.0`.
+1. Bump `version` in `manifest.json` and `CITATION.cff`, add the version to `update.json` (its `update_link` must point at the new tag) and to `CHANGELOG.md` (with the release date), then commit.
+2. Tag and push the tag **first**: `git tag vX.Y.Z && git push origin vX.Y.Z`. Wait for the release workflow to attach the `.xpi` (`gh run watch`).
+3. Only then push `main`.
 
-The release workflow checks that the tag matches `manifest.json`, runs the unit tests, builds the `.xpi` and attaches it to a GitHub release. Installed copies pick it up through `update.json` on `main`.
+The release workflow checks that the tag matches `manifest.json`, runs the unit tests, builds the `.xpi` and attaches it to a GitHub release. Installed copies pick it up through `update.json` on `main`, so `main` must not announce a version before its release exists: that is why the tag goes first.

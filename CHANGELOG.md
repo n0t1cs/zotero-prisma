@@ -2,6 +2,18 @@
 
 All notable changes are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [1.0.0] - 2026-12-17
+
+First stable release: the full PRISMA 2020 pipeline from protocol to data extraction and report.
+
+### Added
+- **Data extraction step** (between full text and the report). Define a form of typed fields (text, number, date, yes/no, pick one, pick several) with stable IDs D1, D2…, then fill it in for every report included at full text: list, filters (not done, done, all), the form beside the abstract and PDF, **Mark as done** (`D`), `J`/`K` to move. Numbers accept a decimal comma; dates take 2024, 2024-05 or 2024-05-17. Answers that are no longer among a field's options are kept and flagged. Values live in the review note and export as **Data extraction (CSV)**, one column per field (PRISMA 2020 items 9–10).
+- **Analysis charts on the report**: included reports per year, included of identified per source, and one chart per yes/no or pick field of the extraction form. Each chart has a hover tooltip, a table view and an SVG export.
+
+### Fixed
+- `CITATION.cff` still reported version 0.2.0.
+- The release checklist in CONTRIBUTING.md pushed `main` before the tag, which could announce an update before its download existed.
+
 ## [0.3.1] - 2026-12-17
 
 ### Changed
@@ -45,6 +57,7 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 ### Added
 - First version: sources from subcollections or the Library Catalog field, deduplication (DOI, PMID, title + year), title/abstract and full-text screening, PRISMA 2020 flow diagram (SVG), decision log CSV, counts JSON, review note.
 
+[1.0.0]: https://github.com/n0t1cs/zotero-prisma/releases/tag/v1.0.0
 [0.3.1]: https://github.com/n0t1cs/zotero-prisma/releases/tag/v0.3.1
 [0.3.0]: https://github.com/n0t1cs/zotero-prisma/releases/tag/v0.3.0
 [0.2.0]: https://github.com/n0t1cs/zotero-prisma/releases/tag/v0.2.0

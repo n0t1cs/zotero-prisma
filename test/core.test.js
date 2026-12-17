@@ -3,6 +3,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const C = require("../content/core.js");
 const D = require("../content/diagram.js");
+const K = require("../content/charts.js");
 
 const P = (code, body) => `prisma:${code}:${body}`;
 
@@ -364,7 +365,7 @@ test("PRISMA guidance links", () => {
     assert.match(link.url, /^https:\/\/[a-z0-9.-]+\.[a-z]{2,}\//, key);
     assert.ok(link.title && link.sub, key);
   }
-  for (const step of ["protocol", "sources", "dedup", "ta", "ft", "report"]) {
+  for (const step of ["protocol", "sources", "dedup", "ta", "ft", "extract", "report"]) {
     const g = C.STEP_GUIDANCE[step];
     assert.ok(g && g.note && g.links.length, step);
     for (const k of g.links) assert.ok(C.PRISMA_LINKS[k], `${step} -> ${k}`);
@@ -514,3 +515,135 @@ test("dedup: Zotero's sets join the plugin's matching; 'not duplicates' is remem
   g = C.findDuplicateGroups(r, { zoteroSets: [[1, 2]], notDuplicates: [["K1", "K2", "K9"]] });
   assert.deepEqual(g.map((x) => x.ids.slice().sort()), [[3, 4]], "a group whose members were all marked not duplicates is hidden");
 });
+
+test("extraction: form, values, progress, CSV, markdown", () => {
+  const config = protoConfig({ sources: { PubMed: { type: "database" }, Scopus: { type: "database" } } });
+  const ex = config.extraction;
+  assert.deepEqual(ex, { fields: [], values: {}, done: {}, seq: 0 }, "new reviews start with an empty form");
+
+  // fields get stable IDs; a deleted ID is not reused
+  const f1 = C.addField(ex, "one", "  Sensor   type ");
+  const f2 = C.addField(ex, "number", "Sample size");
+  const f3 = C.addField(ex, "many", "Environments");
+  assert.deepEqual([f1.id, f2.id, f3.id], ["D1", "D2", "D3"]);
+  assert.equal(f1.name, "Sensor type");
+  f1.options = ["SPAD array", "Single-pixel SPAD"];
+  f3.options = ["Indoor", "Outdoor", "Underground"];
+  const f4 = C.addField(ex, "yesno", "Real robot");
+  const f5 = C.addField(ex, "date", "Data collected");
+
+  // parsing per type
+  assert.deepEqual(C.parseFieldValue(f2, " 12 "), { value: 12 });
+  assert.deepEqual(C.parseFieldValue(f2, "3,5"), { value: 3.5 }, "decimal comma");
+  assert.ok(C.parseFieldValue(f2, "twelve").error);
+  assert.deepEqual(C.parseFieldValue(f2, ""), { value: null }, "empty clears");
+  assert.deepEqual(C.parseFieldValue(f5, "2024-05"), { value: "2024-05" });
+  assert.ok(C.parseFieldValue(f5, "2024-02-30").error, "no February 30");
+  assert.ok(C.parseFieldValue(f5, "05/17/2024").error);
+  assert.deepEqual(C.parseFieldValue(f3, ["Indoor", " indoor", "Outdoor"]), { value: ["Indoor", "Outdoor"] }, "duplicates dropped");
+  assert.deepEqual(C.parseFieldValue(f3, []), { value: null });
+  assert.deepEqual(C.parseFieldValue(f4, false), { value: false }, "no is a value");
+  assert.deepEqual(C.parseFieldValue(f4, "yes"), { value: null }, "only true/false");
+
+  const recs = [
+    rec(1, ["PubMed"], [P("sr", "ta=include"), P("sr", "ft=include")]),
+    rec(2, ["PubMed", "Scopus"], [P("sr", "ta=include"), P("sr", "ft=include")]),
+    rec(3, ["Scopus"], [P("sr", "ta=include"), P("sr", "ft=include")]),
+    rec(4, ["Scopus"], [P("sr", "ta=include"), P("sr", "ft=exclude"), P("sr", "ft-reason=EC1")]),
+    rec(5, ["Scopus"], [P("sr", "dup"), P("sr", "ta=include"), P("sr", "ft=include")]),
+  ];
+  recs[2].year = 2023;
+  recs[1].year = null;
+  ex.values.K1 = { D1: "SPAD array", D2: 40, D3: ["Indoor", "Outdoor"], D4: true, D5: "2024-05" };
+  ex.values.K2 = { D1: "SPAD array", D3: ["Indoor", "Caves"], D4: false };
+  ex.done.K1 = "2026-12-17T10:00:00.000Z";
+  assert.deepEqual(C.extractionRows(config, recs).map((r) => r.id), [1, 2, 3], "full-text includes only; removed records left out");
+  assert.deepEqual(C.extractionProgress(config, recs), { total: 3, done: 1, started: 1, todo: 1 });
+  assert.equal(C.filledFields(config, "K2"), 3);
+  assert.deepEqual(C.strayOptions(f3, ex.values.K2.D3), ["Caves"], "answer not among the options");
+  assert.deepEqual(C.computeFlow(recs, config).extraction, { total: 3, done: 1, started: 1, todo: 1 });
+  assert.match(C.renderReviewNote(config, C.computeFlow(recs, config)), /5 fields · 1 of 3 included reports done, 1 started/);
+
+  // survives a save/load round trip; junk is dropped
+  const back = C.normalizeConfig(JSON.parse(JSON.stringify(Object.assign({}, config, {
+    extraction: Object.assign({}, ex, { fields: [...ex.fields, { id: "X1", name: "bad", type: "text" }, { id: "D9", name: "bad", type: "color" }], values: Object.assign({}, ex.values, { K9: { D1: { nested: 1 } } }) }),
+  }))));
+  assert.deepEqual(back.extraction.fields.map((f) => f.id), ["D1", "D2", "D3", "D4", "D5"]);
+  assert.deepEqual(back.extraction.values.K1, ex.values.K1);
+  assert.equal(back.extraction.values.K9, undefined);
+  assert.equal(back.extraction.seq, 5);
+
+  // CSV: one row per included report, one column per field
+  const csv = C.extractionCSV(C.extractionRows(config, recs), config).split("\r\n");
+  assert.equal(csv[0], "zotero_key,study_id,title,authors,year,venue,doi,sources,extraction_done,Sensor type (D1),Sample size (D2),Environments (D3),Real robot (D4),Data collected (D5)");
+  assert.equal(csv[1], "K1,,T1,,2020,,,PubMed,yes,SPAD array,40,Indoor; Outdoor,Yes,2024-05");
+  assert.equal(csv[2], "K2,,T2,,,,,PubMed; Scopus,no,SPAD array,,Indoor; Caves,No,");
+
+  // deleting a field deletes its values; the next field does not reuse its ID
+  assert.equal(C.removeField(ex, "D5"), 1);
+  assert.equal(ex.values.K1.D5, undefined);
+  assert.equal(C.addField(ex, "text", "Notes").id, "D6");
+  assert.match(C.protocolMarkdown(config), /## Data extraction form \(not part of the registered protocol\)\n\n- \*\*D1\*\* Sensor type: pick one \(SPAD array \/ Single-pixel SPAD\)/);
+});
+
+test("analysis: per year, per source, answers per field", () => {
+  const config = protoConfig({ sources: { PubMed: { type: "database" }, Scopus: { type: "database" } } });
+  const recs = [
+    rec(1, ["PubMed"], [P("sr", "ta=include"), P("sr", "ft=include")]),
+    rec(2, ["PubMed", "Scopus"], [P("sr", "ta=include"), P("sr", "ft=include")]),
+    rec(3, ["Scopus"], [P("sr", "ta=include"), P("sr", "ft=include")]),
+    rec(4, ["Scopus"], [P("sr", "ta=exclude"), P("sr", "ta-reason=EC1")]),
+  ];
+  recs[0].year = 2019;
+  recs[1].year = 2022;
+  recs[2].year = null;
+  const py = C.includedPerYear(config, recs);
+  assert.deepEqual(py.bars, [{ label: "2019", n: 1 }, { label: "2020", n: 0 }, { label: "2021", n: 0 }, { label: "2022", n: 1 }], "empty years kept on the time axis");
+  assert.equal(py.none, 1);
+
+  const flow = C.computeFlow(recs, config);
+  assert.deepEqual(C.includedPerSource(config, recs, flow), [
+    { name: "Scopus", identified: 3, included: 2 },
+    { name: "PubMed", identified: 2, included: 2 },
+  ]);
+
+  const ex = config.extraction;
+  const f = C.addField(ex, "many", "Environments");
+  f.options = ["Indoor", "Outdoor", "Underground"];
+  const yn = C.addField(ex, "yesno", "Real robot");
+  ex.values.K1 = { D1: ["Outdoor"], D2: false };
+  ex.values.K2 = { D1: ["Outdoor", "Indoor", "Caves"], D2: false };
+  ex.values.K4 = { D1: ["Underground"] };
+  assert.deepEqual(C.fieldDistribution(f, config, recs), {
+    bars: [{ label: "Outdoor", n: 2 }, { label: "Indoor", n: 1 }, { label: "Underground", n: 0 }],
+    total: 3, filled: 2, stray: 1,
+  }, "largest first, excluded record 4 ignored, Caves not among the options");
+  assert.deepEqual(C.fieldDistribution(yn, config, recs).bars, [{ label: "Yes", n: 0 }, { label: "No", n: 2 }], "yes before no");
+});
+
+test("charts: SVG marks, labels, escaping", () => {
+  assert.deepEqual(K.ticks(7), [0, 2, 4, 6, 8]);
+  assert.deepEqual(K.ticks(1), [0, 1]);
+  assert.deepEqual(K.ticks(40), [0, 10, 20, 30, 40]);
+  const count = (svg, re) => (svg.match(re) || []).length;
+
+  const cols = K.columnChart([{ label: "2019", n: 2 }, { label: "2020", n: 0 }, { label: "2021", n: 5 }], { width: 400 });
+  assert.equal(count(cols, /class="mark"/g), 2, "a zero draws no column");
+  assert.equal(count(cols, /class="hit"/g), 3, "every column has a hover target, zeros too");
+  assert.match(cols, /data-tip="2021: 5 reports"/);
+  assert.match(cols, /data-tip="2020: 0 reports"/);
+  const many = K.columnChart(Array.from({ length: 30 }, (_, i) => ({ label: String(1990 + i), n: i % 4 })), { width: 600 });
+  assert.match(many, /stroke="#e2e5ea"/, "a value axis with gridlines when the caps are not labelled");
+
+  const bars = K.barChart([{ label: "Outdoor <field>", n: 2 }, { label: "Indoor", n: 1 }, { label: "Caves", n: 0 }], { width: 400, of: 3 });
+  assert.equal(count(bars, /class="mark"/g), 2);
+  assert.match(bars, /Outdoor &lt;field&gt;/, "labels are escaped");
+  assert.match(bars, /data-tip="Indoor: 1 report \(33% of 3 answered\)"/);
+  assert.ok(!/<field>/.test(bars));
+
+  const meters = K.meterList([{ name: "Scopus", value: 2, total: 18 }, { name: "PubMed", value: 0, total: 5 }], { width: 400 });
+  assert.equal(count(meters, /class="mark"/g), 1, "nothing included: track only");
+  assert.match(meters, /data-tip="Scopus: 2 included of 18 identified \(11%\)"/);
+  assert.equal(K.fitText("A very long answer label indeed", 12, 60).endsWith("…"), true);
+});
+

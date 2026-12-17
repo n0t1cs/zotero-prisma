@@ -1,11 +1,12 @@
 /* PRISMA review window controller. */
-/* global PrismaCore, PrismaDiagram, createPrismaAdapter, ChromeUtils, IOUtils,
+/* global PrismaCore, PrismaDiagram, PrismaCharts, createPrismaAdapter, ChromeUtils, IOUtils,
    h, append, clear, icon, iconBtn, dropdown, menuButton, toggle, modal, toast, closePop, popOpen, popKey,
    autosize, pill, modalOpen */
 "use strict";
 
 var { Zotero } = ChromeUtils.importESModule("chrome://zotero/content/zotero.mjs");
 const Core = PrismaCore;
+const Charts = PrismaCharts;
 const A = createPrismaAdapter(Zotero, Core);
 
 const STEPS = [
@@ -14,6 +15,7 @@ const STEPS = [
   { id: "dedup", label: "Deduplication" },
   { id: "ta", label: "Title/abstract" },
   { id: "ft", label: "Full text" },
+  { id: "extract", label: "Data extraction" },
   { id: "report", label: "PRISMA report" },
 ];
 
@@ -43,6 +45,9 @@ const S = {
   protoEdit: null, // { note, before, draft } while amending a registered protocol
   undo: null, // { stage, id, fields } of the last screening decision
   openQuery: new Set(), // sources whose search-string row is open
+  ex: { mode: null, filter: "open", query: "", current: null, order: [] }, // data extraction view
+  exTimer: null,
+  charts: [], // redraw functions of the report's charts (window resize)
 };
 
 // ====================================================================== helpers
@@ -160,6 +165,11 @@ async function init() {
     iconBtn("keyboard", "Keyboard shortcuts (?)", showShortcuts),
     iconBtn("refresh", "Reload items and tags from Zotero (F5)", () => reload().catch(fail), { cls: "reload" }));
   document.addEventListener("keydown", onKey);
+  let resizeTimer;
+  window.addEventListener("resize", () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => { if (S.tab === "report") for (const draw of S.charts) draw(); }, 150);
+  });
   registerNotifier();
 
   if (!S.editable) banner("This library is read-only: you can browse the review but not record decisions.");
@@ -283,6 +293,7 @@ async function reload(render = true) {
     S.view[st].picker = null;
   }
   S.dedup.groups = null;
+  S.ex.order = [];
   if ($("banner").dataset.stale) {
     delete $("banner").dataset.stale;
     banner(null);
@@ -439,6 +450,7 @@ function markStale() {
 /** Refresh after outside changes without losing the screener's place or a field being typed in. */
 function softRefresh() {
   if ((S.tab === "ta" || S.tab === "ft") && Core.isRegistered(S.config)) refreshScreen(S.tab);
+  else if (S.tab === "extract") refreshExtract();
   else if (S.tab === "report") renderTab();
 }
 
@@ -470,6 +482,11 @@ function stepInfo(id) {
       const sought = m.sought + o.sought;
       const open = m.undecided + m.maybe + o.undecided + o.maybe;
       return { locked: !reg, done: reg && sought > 0 && !open && !m.taUndecided && !m.taMaybe, sub: reg ? `${sought - open}/${sought} decided` : "Locked" };
+    }
+    case "extract": {
+      const p = f.extraction;
+      if (!p) return { sub: "No form yet" };
+      return { done: p.total > 0 && p.done === p.total, sub: `${p.done}/${p.total} done` };
     }
     case "report":
       return { done: f.complete, sub: f.complete ? "Complete" : plural(f.warnings.length, "open item") };
@@ -518,6 +535,7 @@ function renderTab() {
       case "dedup": renderDedup(main); break;
       case "ta":
       case "ft": renderScreen(main, S.tab); break;
+      case "extract": renderExtract(main); break;
       case "report": renderReport(main); break;
     }
   } catch (e) {
@@ -2165,6 +2183,645 @@ async function showInZotero(itemID) {
   }
 }
 
+// ====================================================================== data extraction
+
+/** Included reports (full-text includes), the rows of the extraction table. */
+function exRows() {
+  return Core.extractionRows(S.config, S.records);
+}
+
+function exStatus(r) {
+  if (S.config.extraction.done[r.key]) return "done";
+  return Core.filledFields(S.config, r.key) ? "started" : "todo";
+}
+
+function exList() {
+  const v = S.ex;
+  const q = v.query.toLowerCase();
+  let rows = exRows();
+  if (v.filter === "open") rows = rows.filter((r) => exStatus(r) !== "done");
+  else if (v.filter === "done") rows = rows.filter((r) => exStatus(r) === "done");
+  if (q) rows = rows.filter((r) => `${r.title} ${r.creators} ${r.venue} ${r.year || ""} ${r.decision.study || ""}`.toLowerCase().includes(q));
+  return rows.sort((a, b) => (a.title || "").localeCompare(b.title || "")).map((r) => r.id);
+}
+
+/** How many reports have a value for each field. */
+function exValueCounts() {
+  const counts = new Map();
+  for (const vals of Object.values(S.config.extraction.values)) {
+    for (const [id, v] of Object.entries(vals)) if (Core.isFilled(v)) counts.set(id, (counts.get(id) || 0) + 1);
+  }
+  return counts;
+}
+
+/** A form or value change: save, and refresh the counts shortly after (not on every keystroke). */
+function exDirty(r) {
+  scheduleSave();
+  clearTimeout(S.exTimer);
+  S.exTimer = setTimeout(() => {
+    recompute();
+    if (S.tab === "extract" && S.ex.mode === "entry") {
+      renderExSidebar();
+      if (r) updateExRow(r);
+    }
+  }, 250);
+}
+
+function renderExtract(main) {
+  const ex = S.config.extraction;
+  if (S.ex.mode == null) S.ex.mode = ex.fields.length ? "entry" : "design";
+  if (S.ex.mode === "design" || !ex.fields.length) renderExtractDesign(main);
+  else renderExtractEntry(main);
+}
+
+/** After outside changes: keep the field being typed in, refresh the counts and the list. */
+function refreshExtract() {
+  if (S.ex.mode !== "entry" || !$("list-ex")) {
+    renderTab();
+    return;
+  }
+  S.ex.order = exList();
+  renderExSidebar();
+  renderExList();
+  const r = S.ex.current != null ? S.byId.get(S.ex.current) : null;
+  if (!r || !exRows().includes(r)) renderExDetail();
+}
+
+// ---------------------------------------------------------------- form designer
+
+function renderExtractDesign(main) {
+  const ex = S.config.extraction;
+  const counts = exValueCounts();
+  const included = exRows().length;
+  const { page, col, rail } = stepPage(h("div", { class: "page-head" },
+    h("div", null,
+      h("h2", null, "Data extraction form"),
+      h("p", { class: "lead" }, "Define what you record from each included report: the columns of your extraction table. Then fill them in report by report and export the table as CSV.")),
+    h("div", { class: "row" },
+      btn(ex.fields.length ? "Extract data" : "Add a field first", () => { S.ex.mode = "entry"; renderTab(); }, "primary", { icon: "right", disabled: !ex.fields.length }))));
+
+  const list = h("div", { class: "xf-list" });
+  ex.fields.forEach((f, i) => list.append(fieldEditorRow(f, i, counts.get(f.id) || 0)));
+  if (!ex.fields.length) {
+    list.append(h("div", { class: "empty-card" }, icon("table"), h("b", null, "No fields yet"),
+      h("p", { class: "muted" }, "Typical fields: study design, sample size, setting, intervention, outcome measures, main result. Pick a type for each: answers given as yes/no or from a list are charted on the report.")));
+  }
+  const add = menuButton(h("button", { type: "button", class: "btn sm", disabled: !S.editable, id: "xf-add" }, icon("plus"), "Add field", icon("chevron", "dd-chev")),
+    Object.entries(Core.EXTRACTION_TYPES).map(([type, t]) => ({ label: t.label, sub: t.hint, onClick: () => addExField(type) })), { align: "start" });
+  col.append(card("Fields", "layers", [list, h("div", { class: "xf-add" }, add)], { sub: ex.fields.length ? plural(ex.fields.length, "field") : null }));
+
+  rail.append(
+    card("How it works", "info", h("ul", { class: "rail-list" },
+      h("li", null, h("b", null, "Who is in the table: "), `the reports included at full text (${included} now). Reports you include later join it.`),
+      h("li", null, h("b", null, "Field IDs "), "(D1, D2…) never change and are not reused, so the CSV columns stay stable."),
+      h("li", null, h("b", null, "Changing the type "), "is possible until a report has a value for the field."),
+      h("li", null, h("b", null, "Values are stored "), "in the review note in Zotero, with the rest of the review. They sync with the library.")), { cls: "rail-card" }),
+    guidanceCard("extract"));
+  main.append(page);
+}
+
+function fieldEditorRow(f, i, used) {
+  const ex = S.config.extraction;
+  const ro = !S.editable;
+  const T = Core.EXTRACTION_TYPES;
+  const name = h("input", { type: "text", value: f.name, placeholder: "Field name, e.g. Sample size", disabled: ro, maxlength: "120", dataset: { fieldName: f.id } });
+  name.addEventListener("input", () => { f.name = name.value; exDirty(); });
+  name.addEventListener("change", () => {
+    f.name = name.value.replace(/\s+/g, " ").trim();
+    name.value = f.name;
+    exDirty();
+  });
+  const type = dropdown({
+    value: f.type, cls: "sm xf-type-dd", disabled: ro || used > 0,
+    title: used ? `${plural(used, "report")} already have a value, so the type is fixed` : "Field type",
+    options: Object.entries(T).map(([value, t]) => ({ value, label: t.label, sub: t.hint })),
+    onChange: (val) => {
+      f.type = val;
+      if (!T[val].options) f.options = [];
+      exDirty();
+      renderTab();
+    },
+  });
+  const help = h("input", { type: "text", value: f.help, placeholder: "Instructions shown while extracting (optional)", disabled: ro, maxlength: "300" });
+  help.addEventListener("change", () => {
+    f.help = help.value.replace(/\s+/g, " ").trim();
+    help.value = f.help;
+    exDirty();
+  });
+  let opts = null;
+  if (T[f.type].options) {
+    const stray = exRows().filter((r) => Core.strayOptions(f, (ex.values[r.key] || {})[f.id]).length).length;
+    const ta = h("textarea", { class: "autosize", rows: "2", placeholder: "One option per line", disabled: ro, dataset: { fieldOptions: f.id } }, f.options.join("\n"));
+    ta.addEventListener("input", () => autosize(ta));
+    ta.addEventListener("change", () => {
+      f.options = Core.cleanOptions(ta.value.split("\n"));
+      exDirty();
+      renderTab();
+    });
+    opts = h("div", { class: "xf-opts" },
+      h("span", { class: "label" }, "Options"), ta,
+      stray ? h("div", { class: "hint warn-text" }, `${plural(stray, "report")} ${stray === 1 ? "has" : "have"} an answer that is no longer in this list. It is kept, flagged while extracting, and left out of the chart.`)
+        : !f.options.length ? h("div", { class: "hint warn-text" }, "Add at least one option.") : null);
+    autosizeAll(opts);
+  }
+  return h("div", { class: "xf-row", dataset: { field: f.id } },
+    h("span", { class: "crit-id xf-id" }, f.id),
+    h("div", { class: "xf-main" },
+      h("div", { class: "xf-line" }, name, type),
+      help, opts,
+      used ? h("div", { class: "hint" }, `Filled in for ${plural(used, "report")}.`) : null),
+    h("div", { class: "xf-tools" },
+      iconBtn("up", "Move up", () => moveExField(i, -1), { disabled: ro || i === 0 }),
+      iconBtn("down", "Move down", () => moveExField(i, +1), { disabled: ro || i === ex.fields.length - 1 }),
+      iconBtn("trash", used ? `Delete the field and its ${plural(used, "value")}` : "Delete the field", () => deleteExField(f, used).catch(fail), { disabled: ro })));
+}
+
+function addExField(type) {
+  const f = Core.addField(S.config.extraction, type, "");
+  exDirty();
+  renderTab();
+  const inp = document.querySelector(`input[data-field-name="${f.id}"]`);
+  if (inp) {
+    inp.scrollIntoView({ block: "nearest" });
+    inp.focus();
+  }
+}
+
+function moveExField(i, delta) {
+  const list = S.config.extraction.fields;
+  const j = i + delta;
+  if (j < 0 || j >= list.length) return;
+  [list[i], list[j]] = [list[j], list[i]];
+  exDirty();
+  renderTab();
+}
+
+async function deleteExField(f, used) {
+  if (used && !(await modal({
+    title: `Delete ${f.id}${f.name ? ` “${f.name}”` : ""}?`,
+    body: h("p", null, `This also deletes the values recorded for ${plural(used, "report")}. It cannot be undone. Export the extraction table first if you may need them.`),
+    confirmLabel: "Delete field and values",
+    danger: true,
+  }))) return;
+  Core.removeField(S.config.extraction, f.id);
+  exDirty();
+  renderTab();
+  toast(`${f.id} deleted.`);
+}
+
+// ---------------------------------------------------------------- extraction, report by report
+
+function renderExtractEntry(main) {
+  const v = S.ex;
+  if (!exRows().length) {
+    const { page, col, rail } = stepPage(h("div", { class: "page-head" },
+      h("div", null, h("h2", null, "Data extraction"),
+        h("p", { class: "lead" }, "Fill in the extraction form for each report you included at full text.")),
+      h("div", { class: "row" }, btn("Edit form", () => { v.mode = "design"; renderTab(); }, null, { icon: "edit" }))));
+    col.append(h("section", { class: "card" }, h("div", { class: "empty-card" }, icon("file"), h("b", null, "No included reports yet"),
+      h("p", { class: "muted" }, "Reports you include at full text appear here, ready for extraction."),
+      btn("Go to full-text screening", () => switchTab("ft"), null, { icon: "right" }))));
+    rail.append(guidanceCard("extract"));
+    main.append(page);
+    return;
+  }
+  v.order = exList();
+  if (v.current == null || !v.order.includes(v.current)) v.current = v.order[0] ?? null;
+  const search = h("input", { type: "search", placeholder: "Search titles, authors, study IDs", value: v.query, id: "search-ex" });
+  let timer;
+  search.addEventListener("input", () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      v.query = search.value.trim();
+      v.order = exList();
+      renderExList();
+    }, 200);
+  });
+  main.append(h("div", { class: "screen xscreen" },
+    h("aside", { class: "side", id: "side-ex" }),
+    h("div", { class: "listcol" },
+      h("div", { class: "list-tools" },
+        h("div", { class: "search-box" }, icon("search"), search),
+        h("div", { class: "list-meta", id: "meta-ex" })),
+      h("div", { class: "list", id: "list-ex" })),
+    h("div", { class: "detail", id: "detail-ex" })));
+  renderExSidebar();
+  renderExList();
+  renderExDetail();
+}
+
+function renderExSidebar() {
+  const side = $("side-ex");
+  if (!side) return;
+  const keep = side.scrollTop;
+  clear(side);
+  const v = S.ex;
+  const ex = S.config.extraction;
+  const p = Core.extractionProgress(S.config, S.records);
+  const pct = p.total ? Math.round((100 * p.done) / p.total) : 0;
+  side.append(h("div", { class: "side-block" },
+    h("div", { class: "side-title" }, "Extraction progress"),
+    h("div", { class: "prog-big" }, String(p.done), h("small", null, ` / ${p.total}`)),
+    h("div", { class: "prog-sub" }, `${pct}% done · ${p.started} started`),
+    h("div", { class: "stackbar" },
+      p.done ? h("span", { class: "include", style: `width:${(100 * p.done) / p.total}%`, title: `Done: ${p.done}` }) : null,
+      p.started ? h("span", { class: "maybe", style: `width:${(100 * p.started) / p.total}%`, title: `Started: ${p.started}` }) : null)));
+  const facet = (val, label, n, dot) => h("button", {
+    type: "button", class: `facet${v.filter === val ? " active" : ""}`, dataset: { filter: val },
+    onclick: () => {
+      v.filter = val;
+      v.order = exList();
+      if (!v.order.includes(v.current)) v.current = v.order[0] ?? null;
+      renderExSidebar();
+      renderExList();
+      renderExDetail();
+    },
+  }, h("span", { class: `dot ${dot}` }), h("span", { class: "facet-label" }, label), h("span", { class: "facet-n" }, String(n)));
+  side.append(h("div", { class: "side-block" },
+    h("div", { class: "side-title" }, "Show"),
+    facet("open", "Not done", p.todo + p.started, "undecided"),
+    facet("done", "Done", p.done, "include"),
+    facet("all", "All included reports", p.total, "all")));
+  side.append(h("div", { class: "side-block" },
+    h("div", { class: "side-title" }, "Form"),
+    h("ul", { class: "rq-list xf-side-list" }, ex.fields.map((f) => h("li", null, h("b", null, f.id), h("span", null, f.name || "Untitled field")))),
+    h("div", { class: "side-actions" },
+      btn("Edit form", () => { v.mode = "design"; renderTab(); }, "sm", { icon: "edit" }),
+      btn("Export CSV", exportExtraction, "sm", { icon: "download" }))));
+  side.append(guidanceSideBlock("extract"));
+  side.scrollTop = keep;
+}
+
+function exRow(r) {
+  const st = exStatus(r);
+  const n = Core.filledFields(S.config, r.key);
+  const total = S.config.extraction.fields.length;
+  return h("div", { class: `rec${r.id === S.ex.current ? " current" : ""}`, dataset: { id: String(r.id) }, onclick: () => exSelect(r.id) },
+    h("span", { class: `stripe ${st === "done" ? "include" : st === "started" ? "maybe" : ""}` }),
+    h("div", { class: "rec-body" },
+      h("div", { class: "rec-title" }, r.title || "(untitled)"),
+      h("div", { class: "rec-meta" }, [firstAuthor(r), r.year, r.venue].filter(Boolean).join(" · "))),
+    h("div", { class: "rec-side" },
+      st === "done" ? h("span", { class: "tag-dec include" }, "Done") : null,
+      h("span", { class: "codes", title: `${n} of ${total} fields filled in` }, `${n}/${total}`)));
+}
+
+function renderExList() {
+  const v = S.ex;
+  const list = $("list-ex");
+  if (!list) return;
+  clear(list);
+  const meta = $("meta-ex");
+  if (meta) {
+    clear(meta);
+    meta.append(h("span", null, plural(v.order.length, "report")));
+    if (v.query) meta.append(h("span", { class: "fchip" }, h("span", null, `“${v.query}”`)));
+  }
+  if (!v.order.length) {
+    const done = v.filter === "open" && !v.query;
+    list.append(h("div", { class: "empty" }, icon(done ? "check" : "search"),
+      h("b", null, done ? "Every included report is done" : "No reports match"),
+      h("div", null, done ? "Pick “Done” or “All” on the left to review them, or export the table." : "Clear the search or pick another filter.")));
+    return;
+  }
+  for (const id of v.order) {
+    const r = S.byId.get(id);
+    if (r) list.append(exRow(r));
+  }
+  const cur = list.querySelector(".rec.current");
+  if (cur) cur.scrollIntoView({ block: "nearest" });
+}
+
+function updateExRow(r) {
+  const row = document.querySelector(`#list-ex .rec[data-id="${r.id}"]`);
+  if (row) row.replaceWith(exRow(r));
+}
+
+function exSelect(id) {
+  S.ex.current = id;
+  for (const row of document.querySelectorAll("#list-ex .rec.current")) row.classList.remove("current");
+  const row = document.querySelector(`#list-ex .rec[data-id="${id}"]`);
+  if (row) {
+    row.classList.add("current");
+    row.scrollIntoView({ block: "nearest" });
+  }
+  renderExDetail();
+  const pane = $("detail-ex");
+  if (pane) pane.scrollTop = 0;
+}
+
+function exMove(delta) {
+  const v = S.ex;
+  if (!v.order.length) return;
+  let i = v.order.indexOf(v.current);
+  i = i < 0 ? 0 : Math.min(v.order.length - 1, Math.max(0, i + delta));
+  exSelect(v.order[i]);
+}
+
+function renderExDetail() {
+  const pane = $("detail-ex");
+  if (!pane) return;
+  clear(pane);
+  const v = S.ex;
+  const r = v.current != null ? S.byId.get(v.current) : null;
+  if (!r) {
+    pane.append(h("div", { class: "empty" }, icon("file"), h("b", null, "No report selected"), h("div", null, "Pick one from the list.")));
+    return;
+  }
+  const ex = S.config.extraction;
+  const done = !!ex.done[r.key];
+  const idx = v.order.indexOf(r.id);
+  const bar = h("div", { class: "dbar" },
+    h("div", { class: "dbtns" },
+      h("button", {
+        type: "button", id: "ex-done", class: `dec include${done ? " on" : ""}`, disabled: !S.editable,
+        title: done ? "Done. Click to reopen (D)" : "Mark the report done (D)", onclick: () => toggleExDone(r),
+      }, icon("check"), done ? "Done" : "Mark as done", h("kbd", null, "D"))),
+    done ? h("span", { class: "hint" }, `Done ${fmtDate(ex.done[r.key])}`) : null,
+    h("div", { class: "dnav" },
+      iconBtn("left", "Previous (K)", () => exMove(-1), { disabled: idx <= 0 }),
+      h("span", { class: "pos" }, idx >= 0 ? `${idx + 1} / ${v.order.length}` : "—"),
+      iconBtn("right", "Next (J)", () => exMove(+1), { disabled: idx < 0 || idx >= v.order.length - 1 })));
+
+  const fileCard = r.files
+    ? h("div", { class: "filecard" }, icon("file"),
+      h("div", { class: "fc-body" }, h("b", null, r.pdf > 1 ? `${r.pdf} PDFs attached` : r.pdf ? "PDF attached" : "File attached"), h("span", { class: "hint" }, "Opens in its own reader window.")),
+      btn("Open", () => openFile(r.id), "primary", { icon: "eye", kbd: "O" }))
+    : h("div", { class: "filecard none" }, icon("file"),
+      h("div", { class: "fc-body" }, h("b", null, "No full text attached"), h("span", { class: "hint" }, "Attach the PDF to the item in Zotero.")));
+  const head = h("div", { class: "x-head" },
+    h("h2", { class: "art-title" }, r.title || "(untitled)"),
+    r.creators ? h("div", { class: "art-authors" }, r.creators) : null,
+    h("div", { class: "art-meta" }, [r.venue, r.year, r.itemType].filter(Boolean).join(" · ")),
+    h("div", { class: "chips" },
+      r.decision.study ? h("span", { class: "chip", title: "Study ID" }, icon("layers"), r.decision.study) : null,
+      Core.effectiveSources(r).map((s) => h("span", { class: "chip", title: "Source" }, icon("database"), s)),
+      r.doi ? h("button", { type: "button", class: "chip", title: "Open DOI", onclick: () => Zotero.launchURL(`https://doi.org/${r.doi}`) }, icon("external"), `DOI ${r.doi}`) : null,
+      h("button", { type: "button", class: "chip", onclick: () => showInZotero(r.id) }, icon("zotero"), "Show in Zotero")));
+  const form = h("div", { class: "xform", id: "xform" }, ex.fields.map((f) => fieldInput(r, f)));
+  pane.append(bar, h("div", { class: "xcontent" },
+    h("div", { class: "x-main" }, head, h("div", { class: "section-label" }, "Extraction form"), form),
+    h("div", { class: "x-side" }, fileCard,
+      h("div", { class: "x-abstract" }, h("div", { class: "section-label" }, "Abstract"),
+        r.abstract ? h("div", { class: "abstract" }, r.abstract) : h("p", { class: "faint" }, "No abstract in Zotero.")))));
+  autosizeAll(pane);
+}
+
+function setExValue(r, id, value) {
+  const ex = S.config.extraction;
+  const vals = ex.values[r.key] || (ex.values[r.key] = {});
+  if (value == null) delete vals[id];
+  else vals[id] = value;
+  if (!Object.keys(vals).length) delete ex.values[r.key];
+  exDirty(r);
+}
+
+/** One field of the form for one report. Typed fields save as you type; numbers and dates when you leave the box. */
+function fieldInput(r, f) {
+  const vals = S.config.extraction.values[r.key] || {};
+  const v = vals[f.id];
+  const ro = !S.editable;
+  const wrap = h("div", { class: "xf", dataset: { field: f.id } });
+  const err = h("div", { class: "xf-err", hidden: true });
+  const set = (raw) => {
+    const res = Core.parseFieldValue(f, raw);
+    if (res.error) {
+      err.textContent = res.error;
+      err.hidden = false;
+      wrap.classList.add("invalid");
+      return false;
+    }
+    err.hidden = true;
+    wrap.classList.remove("invalid");
+    setExValue(r, f.id, res.value);
+    return true;
+  };
+  const redraw = () => {
+    const next = fieldInput(r, f);
+    wrap.replaceWith(next);
+    const b = next.querySelector("button.on, button");
+    if (b) b.focus();
+  };
+  let control;
+  switch (f.type) {
+    case "text":
+      control = h("textarea", { class: "autosize", rows: "1", disabled: ro, placeholder: "Type here" }, v == null ? "" : String(v));
+      control.addEventListener("input", () => {
+        autosize(control);
+        set(control.value);
+      });
+      break;
+    case "number":
+    case "date":
+      control = h("input", { type: "text", class: "xf-short", value: v == null ? "" : String(v), disabled: ro, placeholder: Core.EXTRACTION_TYPES[f.type].hint });
+      control.addEventListener("input", () => {
+        err.hidden = true;
+        wrap.classList.remove("invalid");
+      });
+      control.addEventListener("change", () => {
+        if (!set(control.value)) return;
+        const now = (S.config.extraction.values[r.key] || {})[f.id];
+        control.value = now == null ? "" : String(now);
+      });
+      break;
+    case "yesno": {
+      const b = (val, label) => h("button", {
+        type: "button", class: `seg-btn${v === val ? " on" : ""}`, disabled: ro, "aria-pressed": String(v === val),
+        onclick: () => { set(v === val ? null : val); redraw(); },
+      }, label);
+      control = h("div", { class: "seg", role: "group" }, b(true, "Yes"), b(false, "No"));
+      break;
+    }
+    default: { // one, many
+      const cur = Core.isFilled(v) ? [].concat(v) : [];
+      const has = (o) => cur.some((x) => String(x).toLowerCase() === o.toLowerCase());
+      const chips = f.options.map((o) => h("button", {
+        type: "button", class: `opt-chip${has(o) ? " on" : ""}`, disabled: ro, "aria-pressed": String(has(o)),
+        onclick: () => {
+          if (f.type === "one") set(has(o) ? null : o);
+          else set(has(o) ? cur.filter((x) => String(x).toLowerCase() !== o.toLowerCase()) : cur.concat(o));
+          redraw();
+        },
+      }, f.type === "many" ? icon(has(o) ? "check" : "plus") : null, o));
+      const stray = Core.strayOptions(f, v).map((o) => h("button", {
+        type: "button", class: "opt-chip on stray", disabled: ro, title: "No longer among the field's options. Click to remove it.",
+        onclick: () => {
+          set(f.type === "one" ? null : cur.filter((x) => x !== o));
+          redraw();
+        },
+      }, icon("warn"), o, icon("x")));
+      control = h("div", { class: "opt-row", role: "group" }, chips, stray,
+        f.options.length ? null : h("span", { class: "hint" }, "No options yet. Add them with Edit form."));
+    }
+  }
+  append(wrap,
+    h("div", { class: "xf-label" },
+      h("span", { class: "xf-id" }, f.id),
+      h("span", { class: "xf-name" }, f.name || "Untitled field"),
+      h("span", { class: "xf-type" }, f.type === "many" ? "pick several" : f.type === "one" ? "pick one" : Core.EXTRACTION_TYPES[f.type].label.toLowerCase())),
+    f.help ? h("div", { class: "hint xf-help" }, f.help) : null,
+    control, err);
+  return wrap;
+}
+
+function toggleExDone(r) {
+  if (!S.editable) return;
+  const ex = S.config.extraction;
+  const nowDone = !ex.done[r.key];
+  if (nowDone) ex.done[r.key] = new Date().toISOString();
+  else delete ex.done[r.key];
+  clearTimeout(S.exTimer);
+  scheduleSave();
+  recompute();
+  renderExSidebar();
+  updateExRow(r);
+  const i = S.ex.order.indexOf(r.id);
+  if (nowDone && i >= 0 && i < S.ex.order.length - 1) {
+    exSelect(S.ex.order[i + 1]);
+    toast(Core.filledFields(S.config, r.key) ? "Marked done." : "Marked done, with no field filled in.", {
+      kind: "include",
+      action: { label: "Undo", onClick: () => { delete ex.done[r.key]; scheduleSave(); recompute(); renderExSidebar(); updateExRow(r); exSelect(r.id); } },
+    });
+  } else {
+    renderExDetail();
+  }
+}
+
+function exportExtraction() {
+  const rows = exRows().sort((a, b) => (a.title || "").localeCompare(b.title || ""));
+  return saveFile(`${fileBase()}-extraction.csv`, "CSV", "*.csv", Core.extractionCSV(rows, S.config));
+}
+
+/** Keys on the data extraction step. Returns true when handled. */
+function exKey(e) {
+  if (S.ex.mode !== "entry" || !S.config.extraction.fields.length || !$("list-ex")) return false;
+  const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+  if (k === "j" || k === "ArrowDown") exMove(+1);
+  else if (k === "k" || k === "ArrowUp") exMove(-1);
+  else if (k === "d") {
+    const r = S.byId.get(S.ex.current);
+    if (r) toggleExDone(r);
+  } else if (k === "o") {
+    if (S.ex.current != null) openFile(S.ex.current);
+  } else if (k === "/") $("search-ex").focus();
+  else return false;
+  return true;
+}
+
+// ====================================================================== report: analysis charts
+
+/** On-screen chart colours from the theme (light or dark); exports use the charts' light defaults. */
+function chartColors() {
+  const cs = getComputedStyle(document.documentElement);
+  const v = (n) => cs.getPropertyValue(n).trim();
+  return { surface: v("--surface"), text: v("--text"), text2: v("--text-2"), grid: v("--border"), bar: v("--accent"), track: v("--chart-track") };
+}
+
+/**
+ * A chart card: the chart drawn to the card's width, a hover/focus tooltip per mark, a table view
+ * and an SVG export. o: { key, title, icon, sub, note, empty, svg(width, colors), table: { head, rows } }.
+ */
+function chartCard(o) {
+  const wrap = h("div", { class: "chart-wrap" });
+  const tip = h("div", { class: "chart-tip", role: "tooltip" });
+  tip.hidden = true;
+  let asTable = false;
+  const draw = () => {
+    if (!wrap.isConnected) return;
+    clear(wrap);
+    if (o.empty) {
+      wrap.append(h("p", { class: "chart-empty" }, o.empty));
+      return;
+    }
+    if (asTable) {
+      wrap.append(h("table", { class: "data" },
+        h("thead", null, h("tr", null, o.table.head.map((x, i) => h("th", { class: i ? "num" : null }, x)))),
+        h("tbody", null, o.table.rows.map((row) => h("tr", null, row.map((x, i) => h("td", { class: i ? "num" : null }, String(x))))))));
+      return;
+    }
+    const w = Math.max(240, Math.floor(wrap.clientWidth || 480));
+    const doc = new DOMParser().parseFromString(o.svg(w, chartColors()), "image/svg+xml");
+    wrap.append(document.importNode(doc.documentElement, true), tip);
+  };
+  const place = (x, y) => {
+    const b = wrap.getBoundingClientRect();
+    tip.style.left = `${Math.max(4, Math.min(x - b.left + 12, b.width - tip.offsetWidth - 4))}px`;
+    tip.style.top = `${Math.max(4, y - b.top - tip.offsetHeight - 10)}px`;
+  };
+  const show = (t, x, y) => {
+    tip.textContent = t.getAttribute("data-tip");
+    tip.hidden = false;
+    place(x, y);
+  };
+  wrap.addEventListener("mousemove", (e) => {
+    const t = e.target.closest && e.target.closest("[data-tip]");
+    if (t) show(t, e.clientX, e.clientY);
+    else tip.hidden = true;
+  });
+  wrap.addEventListener("mouseleave", () => { tip.hidden = true; });
+  wrap.addEventListener("focusin", (e) => {
+    const t = e.target.closest && e.target.closest("[data-tip]");
+    if (!t) return;
+    const b = t.getBoundingClientRect();
+    show(t, b.left + b.width / 2 - 12, b.top + 8);
+  });
+  wrap.addEventListener("focusout", () => { tip.hidden = true; });
+  const right = o.empty ? null : h("div", { class: "row chart-tools" },
+    toggle({ checked: false, label: "Table", title: "Show the numbers as a table", onChange: (val) => { asTable = val; draw(); } }),
+    iconBtn("download", "Save as SVG", () => saveFile(`${fileBase()}-${o.key}.svg`, "SVG image", "*.svg", o.svg(640, null)).catch(fail)));
+  const el = card(o.title, o.icon, [wrap, o.note ? h("p", { class: "hint chart-note" }, o.note) : null], { sub: o.sub, right, cls: "chart-card" });
+  el.dataset.chart = o.key;
+  S.charts.push(draw);
+  requestAnimationFrame(draw);
+  return el;
+}
+
+function analysisSection() {
+  const c = S.config;
+  S.charts = [];
+  const cards = [];
+  const py = Core.includedPerYear(c, S.records);
+  const included = py.bars.reduce((sum, b) => sum + b.n, 0) + py.none;
+  cards.push(chartCard({
+    key: "per-year", title: "Included reports per year", icon: "chart",
+    sub: included ? plural(included, "report") : null,
+    empty: !included ? "No included reports yet." : !py.bars.length ? "None of the included reports has a year in Zotero." : null,
+    note: py.none ? `${plural(py.none, "report")} without a year in Zotero ${py.none === 1 ? "is" : "are"} not shown.` : null,
+    svg: (w, colors) => Charts.columnChart(py.bars, { width: w, height: 220, colors, title: "Included reports per year" }),
+    table: { head: ["Year", "Reports"], rows: py.bars.map((b) => [b.label, b.n]).concat(py.none ? [["No year", py.none]] : []) },
+  }));
+  const ps = Core.includedPerSource(c, S.records, S.flow);
+  cards.push(chartCard({
+    key: "per-source", title: "Included of identified, per source", icon: "database",
+    empty: !ps.length ? "No sources yet." : null,
+    note: "Records identified in each source, and how many of them became included reports. A report found in several sources counts in each.",
+    svg: (w, colors) => Charts.meterList(ps.map((x) => ({ name: x.name, value: x.included, total: x.identified })), { width: w, colors, title: "Included of identified, per source" }),
+    table: { head: ["Source", "Identified", "Included", "Share"], rows: ps.map((x) => [x.name, x.identified, x.included, x.identified ? `${Math.round((100 * x.included) / x.identified)}%` : "—"]) },
+  }));
+  const charted = c.extraction.fields.filter((f) => f.type === "yesno" || f.type === "one" || f.type === "many");
+  for (const f of charted) {
+    const d = Core.fieldDistribution(f, c, S.records);
+    const title = `${f.id} · ${f.name || "Untitled field"}`;
+    cards.push(chartCard({
+      key: `field-${f.id}`, title, icon: "chart",
+      sub: `${d.filled} of ${d.total} answered`,
+      empty: !d.bars.length ? "The field has no options yet." : !d.filled ? "No answers yet." : null,
+      note: [f.type === "many" ? "Several answers per report, so the bars can add up to more than the reports." : null,
+        d.stray ? `${plural(d.stray, "answer")} no longer among the options ${d.stray === 1 ? "is" : "are"} left out.` : null].filter(Boolean).join(" ") || null,
+      svg: (w, colors) => Charts.barChart(d.bars, { width: w, colors, of: d.filled, title }),
+      table: { head: ["Answer", "Reports", "Share of answered"], rows: d.bars.map((b) => [b.label, b.n, d.filled ? `${Math.round((100 * b.n) / d.filled)}%` : "—"]) },
+    }));
+  }
+  return h("section", { class: "analysis" },
+    h("div", { class: "analysis-head" },
+      h("h3", null, "Analysis"),
+      h("span", { class: "hint" }, charted.length
+        ? "Included reports only. Each chart has a table view and an SVG export for the manuscript."
+        : "Included reports only. Yes/no and pick fields of the data extraction form are charted here too."),
+      charted.length ? null : btn("Open data extraction", () => switchTab("extract"), "sm ghost", { icon: "right" })),
+    h("div", { class: "analysis-grid" }, cards));
+}
+
 // ====================================================================== report
 
 function currentSVG() {
@@ -2272,6 +2929,9 @@ function renderReport(main) {
     exportRow("download", "Flow diagram (PNG)", "2× raster image", exportPNG),
     exportRow("note", "Decision log (CSV)", "Every record, its decisions and cited criteria", () => saveFile(`${fileBase()}-decisions.csv`, "CSV", "*.csv", Core.decisionsCSV(rows, c))),
     exportRow("book", "Protocol (Markdown)", "Research questions, criteria, amendments", exportProtocol),
+    c.extraction.fields.length
+      ? exportRow("table", "Data extraction (CSV)", `${plural(c.extraction.fields.length, "field")} for each included report`, exportExtraction)
+      : exportRow("table", "Data extraction (CSV)", "Define the form in the Data extraction step first", () => switchTab("extract")),
     exportRow("layers", "Counts (JSON)", "All PRISMA numbers, machine-readable", () => saveFile(`${fileBase()}-counts.json`, "JSON", "*.json", JSON.stringify({
       review: { name: c.name, code: c.code, scope: A.scopeLabel(S.libraryID, S.collectionKey) },
       protocol: c.protocol,
@@ -2285,6 +2945,7 @@ function renderReport(main) {
     h("ul", { class: "rq-list", style: "padding:0" }, c.protocol.rqs.map((x) => h("li", null, h("b", null, x.id), h("span", null, x.text)))),
   ], { right: btn("Open", () => switchTab("protocol"), "sm") });
   page.append(h("div", { class: "report" }, h("div", { class: "report-left" }, colA, colB), h("div", { class: "report-c" }, status, exports, proto, guidanceCard("report"))));
+  page.append(analysisSection());
   main.append(page);
 }
 
@@ -2329,11 +2990,12 @@ function showShortcuts() {
       row(["U"], "Back to undecided"),
       row(["J"], "Next record (also ↓)"),
       row(["K"], "Previous record (also ↑)"),
-      row(["O"], "Open the PDF (full text)"),
+      row(["O"], "Open the PDF (full text, data extraction)"),
       row(["L"], "Type a label for the current record"),
       row(["/"], "Search the list"),
       row(["Ctrl", "Z"], "Undo the last decision"),
-      row(["Ctrl", "1–6"], "Go to step 1–6"),
+      row(["D"], "Mark the report done or not done (data extraction)"),
+      row(["Ctrl", "1–7"], "Go to step 1–7"),
       row(["F5"], "Reload from Zotero"),
       row(["?"], "This list"))),
   });
@@ -2347,7 +3009,7 @@ function onKey(e) {
     reload().catch(fail);
     return;
   }
-  if ((e.ctrlKey || e.metaKey) && /^[1-6]$/.test(e.key) && S.config && !$("steps").hidden) {
+  if ((e.ctrlKey || e.metaKey) && /^[1-7]$/.test(e.key) && S.config && !$("steps").hidden) {
     e.preventDefault();
     switchTab(STEPS[Number(e.key) - 1].id);
     return;
@@ -2367,6 +3029,10 @@ function onKey(e) {
   if (e.key === "?") {
     e.preventDefault();
     showShortcuts();
+    return;
+  }
+  if (S.tab === "extract" && S.config) {
+    if (exKey(e)) e.preventDefault();
     return;
   }
   const stage = S.tab;

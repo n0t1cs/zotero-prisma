@@ -773,3 +773,96 @@ td svg.icon { width: 12px; height: 12px; color: var(--lab); vertical-align: -1px
   .undecided-hint { margin: 0; padding: 10px 12px; border: 1px dashed var(--border-strong); border-radius: var(--radius); }
   .d-abstract .abstract { max-width: 100ch; }
 }
+
+/* ------------------------------------------------------------------ data extraction */
+/* chart track: a lighter step of the accent ramp, validated per theme (light 2.02:1, dark 2.14:1 vs surface) */
+:root { --chart-track: #9fb6ee; }
+@media (prefers-color-scheme: dark) { :root { --chart-track: #34508f; } }
+
+/* form designer */
+.xf-list { display: flex; flex-direction: column; gap: 10px; }
+.xf-row { display: flex; align-items: flex-start; gap: 10px; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-2); }
+.crit-id.xf-id { background: var(--accent-soft); color: var(--accent); margin-top: 6px; }
+.xf-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+.xf-line { display: flex; gap: 8px; align-items: center; }
+.xf-line input { flex: 1; min-width: 0; font-weight: 600; }
+.xf-line .dd { flex: none; width: 150px; }
+.xf-main > input { font-size: 12.5px; }
+.xf-opts { display: flex; flex-direction: column; gap: 4px; }
+.xf-opts textarea { min-height: 52px; }
+.xf-tools { display: flex; flex-direction: column; gap: 2px; flex: none; }
+.xf-add { margin-top: 12px; }
+
+/* extraction pane */
+.xscreen .side-actions { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 6px 0; }
+.xf-side-list li span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.xcontent { padding: 18px 26px 40px; display: flex; flex-direction: column; gap: 20px; max-width: 900px; }
+.x-head .chips { margin-top: 8px; }
+.x-main > .section-label { margin-top: 20px; }
+.x-side .filecard { margin-bottom: 16px; }
+.x-abstract .abstract { max-height: 420px; overflow: auto; }
+@media (min-width: 1600px) {
+  .xcontent { display: grid; grid-template-columns: minmax(0, 1fr) minmax(300px, 380px); gap: 28px; align-items: start; max-width: 1500px; }
+  .x-main, .x-side { min-width: 0; }
+  .x-side { position: sticky; top: 0; }
+  .x-side .filecard { flex-wrap: wrap; }
+  .x-side .filecard .fc-body { flex: 1 1 200px; }
+}
+.xform { display: flex; flex-direction: column; gap: 2px; }
+.xf { padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); }
+.xf + .xf { margin-top: 8px; }
+.xf.invalid { border-color: var(--exc); }
+.xf-label { display: flex; align-items: baseline; gap: 8px; margin-bottom: 6px; }
+.xf-label .xf-id { font: 700 10.5px var(--mono); color: var(--accent); background: var(--accent-soft); padding: 1px 5px; border-radius: 4px; flex: none; }
+.xf-label .xf-name { font-weight: 650; flex: 1; min-width: 0; }
+.xf-label .xf-type { font-size: 11px; color: var(--text-3); flex: none; }
+.xf-help { margin: -2px 0 8px; }
+.xf textarea { min-height: 34px; }
+.xf input.xf-short { width: 260px; max-width: 100%; }
+.xf-err { color: var(--exc); font-size: 12px; margin-top: 6px; }
+.xf-err[hidden] { display: none; }
+
+/* yes / no segmented control */
+.seg { display: inline-flex; border: 1px solid var(--border-strong); border-radius: var(--radius-sm); overflow: hidden; background: var(--surface); }
+.seg-btn { min-width: 64px; height: 30px; padding: 0 14px; border: none; background: transparent; color: var(--text-2); font: inherit; font-weight: 600; cursor: pointer; }
+.seg-btn + .seg-btn { border-left: 1px solid var(--border-strong); }
+.seg-btn:hover:not(:disabled) { background: var(--hover); color: var(--text); }
+.seg-btn.on { background: var(--accent); color: var(--on-accent); }
+.seg-btn:disabled { cursor: default; opacity: .6; }
+
+/* pick one / pick several */
+.opt-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.opt-chip {
+  display: inline-flex; align-items: center; gap: 5px; max-width: 100%; min-height: 28px; padding: 3px 12px; border-radius: 14px;
+  border: 1px solid var(--border-strong); background: var(--surface); color: var(--text); font: inherit; font-size: 12.5px; cursor: pointer; text-align: left;
+}
+.opt-chip svg.icon { width: 12px; height: 12px; flex: none; stroke-width: 2.4; color: var(--text-3); }
+.opt-chip:hover:not(:disabled) { background: var(--hover); }
+.opt-chip.on { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: 600; }
+.opt-chip.on svg.icon { color: var(--accent); }
+.opt-chip.stray { background: var(--maybe-soft); border-color: var(--maybe-line); color: var(--maybe); }
+.opt-chip.stray svg.icon { color: var(--maybe); }
+.opt-chip:disabled { cursor: default; }
+
+/* ------------------------------------------------------------------ report: analysis */
+.analysis { margin-top: 8px; }
+.analysis-head { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; margin: 6px 0 12px; }
+.analysis-head h3 { font-size: 16px; }
+.analysis-head .hint { flex: 1; min-width: 0; }
+.analysis-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 440px), 1fr)); gap: 16px; align-items: start; }
+.analysis-grid > .card { margin: 0; }
+.chart-card .card-body { padding-top: 10px; }
+.chart-tools { gap: 6px; flex: none; }
+.chart-wrap { position: relative; min-height: 40px; }
+.chart-wrap svg { display: block; width: 100%; height: auto; overflow: visible; color: var(--text); }
+.chart-wrap .hit { cursor: default; outline: none; }
+.chart-wrap .hit:hover, .chart-wrap .hit:focus { fill: currentColor; fill-opacity: .06; }
+.chart-wrap .hit:focus-visible { stroke: var(--accent); stroke-width: 1.5; }
+.chart-wrap table.data { margin: 0 -18px; width: calc(100% + 36px); }
+.chart-empty { color: var(--text-3); margin: 8px 0; }
+.chart-note { margin: 10px 0 0; }
+.chart-tip {
+  position: absolute; z-index: 5; pointer-events: none; max-width: 280px; padding: 6px 9px; border-radius: 7px;
+  background: var(--text); color: var(--surface); font-size: 12px; line-height: 1.35; box-shadow: 0 4px 14px rgba(0, 0, 0, .18);
+}
+.chart-tip[hidden] { display: none; }

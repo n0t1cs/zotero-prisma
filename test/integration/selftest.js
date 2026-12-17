@@ -192,7 +192,7 @@ async function run() {
 
   R.tabs = {};
   const step = (tab) => rw.document.querySelector(`#steps button[data-tab="${tab}"]`).click();
-  for (const tab of ["protocol", "sources", "dedup", "ta", "ft", "report"]) {
+  for (const tab of ["protocol", "sources", "dedup", "ta", "ft", "extract", "report"]) {
     step(tab);
     await Zotero.Promise.delay(400);
     R.tabs[tab] = { status: rw.document.getElementById("status").textContent, statusClass: rw.document.getElementById("status").className, chars: rw.document.getElementById("main").textContent.length };
@@ -231,7 +231,7 @@ async function run() {
   Zotero.launchURL = (u) => launched.push(u);
   try {
     const guided = [];
-    for (const tab of ["protocol", "sources", "dedup", "ta", "ft", "report"]) {
+    for (const tab of ["protocol", "sources", "dedup", "ta", "ft", "extract", "report"]) {
       step(tab);
       await Zotero.Promise.delay(250);
       guided.push(!!rw.document.querySelector(`[data-step="${tab}"] .guidance-links .chip`));
@@ -332,6 +332,82 @@ async function run() {
   ok("report counts included reports per RQ and label", labCells.join(" / ") === "RQ1 Does it work?|1|1 / Field trials|1|1", labCells);
   ok("report says every included report answers an RQ", /Every included report is marked/.test(labCard?.textContent || ""));
 
+  // data extraction: design a form, fill it in for the included report, mark it done, chart and export it
+  {
+    const q = (sel) => rw.document.querySelector(sel);
+    const fire = (el, type) => el.dispatchEvent(new rw.Event(type, { bubbles: true }));
+    step("extract");
+    await Zotero.Promise.delay(300);
+    ok("extraction opens on the form designer while the form is empty", !!q(".xf-list") && !!q("#xf-add") && /No form yet/.test(q('#steps button[data-tab="extract"]').textContent));
+    q("#xf-add").click();
+    await Zotero.Promise.delay(200);
+    [...rw.document.querySelectorAll(".pop .pop-item")].find((b) => /^Pick one/.test(b.textContent)).click();
+    await Zotero.Promise.delay(300);
+    const nameIn = q('input[data-field-name="D1"]');
+    ok("'Add field' adds D1 and focuses its name", !!nameIn && rw.document.activeElement === nameIn);
+    nameIn.value = "Sensor type";
+    fire(nameIn, "input");
+    fire(nameIn, "change");
+    const optsIn = q('textarea[data-field-options="D1"]');
+    optsIn.value = "SPAD array\n single-pixel SPAD \nspad ARRAY\n";
+    fire(optsIn, "change");
+    await Zotero.Promise.delay(200);
+    rw.addExField("number");
+    await Zotero.Promise.delay(200);
+    const numName = q('input[data-field-name="D2"]');
+    numName.value = "Sample size";
+    fire(numName, "change");
+    ok("options are cleaned (trimmed, case-insensitive duplicates dropped)", q('textarea[data-field-options="D1"]').value === "SPAD array\nsingle-pixel SPAD", q('textarea[data-field-options="D1"]').value);
+    [...rw.document.querySelectorAll(".page-head .btn")].find((b) => /Extract data/.test(b.textContent)).click();
+    await Zotero.Promise.delay(300);
+    const exRows = [...rw.document.querySelectorAll("#list-ex .rec")].map((n) => Number(n.dataset.id));
+    ok("extraction lists the included report only", exRows.length === 1 && exRows[0] === I.A.id, exRows);
+    [...rw.document.querySelectorAll('#detail-ex .xf[data-field="D1"] .opt-chip')].find((b) => b.textContent === "SPAD array").click();
+    await Zotero.Promise.delay(100);
+    let num = q('#detail-ex .xf[data-field="D2"] input');
+    num.value = "abc";
+    fire(num, "change");
+    await Zotero.Promise.delay(100);
+    const numErr = q('#detail-ex .xf[data-field="D2"] .xf-err');
+    await Zotero.Promise.delay(300);
+    ok("a number field rejects text with a message and stores nothing", !numErr.hidden && /Not a number/.test(numErr.textContent)
+      && q(`#list-ex .rec[data-id="${I.A.id}"] .codes`)?.textContent === "1/2", q(`#list-ex .rec[data-id="${I.A.id}"] .codes`)?.textContent);
+    num.value = "3,5";
+    fire(num, "change");
+    await Zotero.Promise.delay(400);
+    ok("list row counts the filled fields", q(`#list-ex .rec[data-id="${I.A.id}"] .codes`)?.textContent === "2/2");
+    press("d");
+    await Zotero.Promise.delay(1200);
+    ok("'d' marks the report done; the step shows 1/1 done", /1\/1 done/.test(q('#steps button[data-tab="extract"]').textContent) && !!q(`#list-ex .rec[data-id="${I.A.id}"] .tag-dec.include`),
+      q('#steps button[data-tab="extract"]').textContent);
+    const savedEx = (await A.findReview(libraryID, root.key)).review.config.extraction;
+    ok("values are saved per report (pick one, decimal comma)", JSON.stringify(savedEx.values[I.A.key]) === '{"D1":"SPAD array","D2":3.5}' && !!savedEx.done[I.A.key], savedEx.values);
+    step("report");
+    await Zotero.Promise.delay(500);
+    const charts = [...rw.document.querySelectorAll(".analysis [data-chart]")].map((c) => c.dataset.chart);
+    ok("report charts: per year, per source and the pick-one field (not the number field)", charts.join() === "per-year,per-source,field-D1", charts);
+    const d1 = q('.analysis [data-chart="field-D1"]');
+    const tips = [...d1.querySelectorAll("[data-tip]")].map((t) => t.getAttribute("data-tip"));
+    ok("field chart draws one bar with a tooltip per answer", d1.querySelectorAll("svg .mark").length === 1 && tips[0] === "SPAD array: 1 report (100% of 1 answered)", tips);
+    d1.querySelector(".switch input").click();
+    await Zotero.Promise.delay(200);
+    ok("chart table view lists the answers", [...d1.querySelectorAll("tbody tr")].map((tr) => tr.textContent).join("|") === "SPAD array1100%|single-pixel SPAD00%");
+    const csvRow = [...rw.document.querySelectorAll(".export b")].some((b) => b.textContent === "Data extraction (CSV)");
+    ok("exports offer the extraction table", csvRow);
+    const saved = [];
+    const realSave = rw.saveFile;
+    rw.saveFile = async (name, title, mask, data) => { saved.push({ name, data }); return null; };
+    try {
+      [...rw.document.querySelectorAll(".export")].find((b) => /Data extraction \(CSV\)/.test(b.textContent)).click();
+      await Zotero.Promise.delay(300);
+    } finally {
+      rw.saveFile = realSave;
+    }
+    const csv = saved.length ? String(saved[0].data).split("\r\n") : [];
+    ok("extraction CSV export: one column per field", saved.length === 1 && /-extraction\.csv$/.test(saved[0].name)
+      && csv[0].endsWith("extraction_done,Sensor type (D1),Sample size (D2)") && csv[1].endsWith(",yes,SPAD array,3.5"), csv.slice(0, 2));
+  }
+
   // protocol: the label card renames the label on every record
   step("protocol");
   await Zotero.Promise.delay(300);
@@ -358,6 +434,9 @@ async function run() {
   const labelled = await A.findReview(libraryID, root.key);
   ok("labels saved in the review note", labelled.review && labelled.review.config.labels.join() === "Field studies" && /Included reports by research question and label/.test(labelled.review.note.getNote()),
     labelled.review && labelled.review.config.labels);
+  const exSaved = labelled.review && labelled.review.config.extraction;
+  ok("extraction form, values and done mark saved in the review note", exSaved && exSaved.fields.map((f) => f.name).join() === "Sensor type,Sample size"
+    && exSaved.values[I.A.key].D2 === 3.5 && !!exSaved.done[I.A.key] && /2 fields · 1 of 1 included reports done/.test(labelled.review.note.getNote()), exSaved);
 
   // a review whose protocol is not registered keeps screening locked
   const locked = new Zotero.Collection();
