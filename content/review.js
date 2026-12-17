@@ -1,0 +1,1944 @@
+/* PRISMA review window controller. */
+/* global PrismaCore, PrismaDiagram, createPrismaAdapter, ChromeUtils, IOUtils,
+   h, append, clear, icon, iconBtn, dropdown, menuButton, toggle, modal, toast, closePop, popOpen, popKey,
+   autosize, pill, modalOpen */
+"use strict";
+
+var { Zotero } = ChromeUtils.importESModule("chrome://zotero/content/zotero.mjs");
+const Core = PrismaCore;
+const A = createPrismaAdapter(Zotero, Core);
+
+const STEPS = [
+  { id: "protocol", label: "Protocol" },
+  { id: "sources", label: "Sources" },
+  { id: "dedup", label: "Deduplication" },
+  { id: "ta", label: "Title/abstract" },
+  { id: "ft", label: "Full text" },
+  { id: "report", label: "PRISMA report" },
+];
+
+const newView = () => ({
+  filter: "undecided", reason: null, keyword: null, source: null, query: "", sort: "title",
+  current: null, order: [], limit: 500, autoAdvance: true, picker: null,
+});
+
+const S = {
+  libraryID: null,
+  collectionKey: null,
+  editable: true,
+  note: null,
+  config: null,
+  records: [],
+  byId: new Map(),
+  flow: null,
+  flowDirty: false,
+  tab: "protocol",
+  saveTimer: null,
+  notifierID: null,
+  rerenderTimer: null,
+  view: { ta: newView(), ft: newView() },
+  dedup: { groups: null, keep: new Map(), skip: new Set(), limit: 150 },
+  diagramTitle: false,
+  scopeCollectionIDs: new Set(),
+  protoEdit: null, // { note, before, draft } while amending a registered protocol
+  undo: null, // { stage, id, fields } of the last screening decision
+  openQuery: new Set(), // sources whose search-string row is open
+};
+
+// ====================================================================== helpers
+
+const $ = (id) => document.getElementById(id);
+
+function setStatus(msg, kind) {
+  const el = $("status");
+  el.textContent = msg || "";
+  el.className = kind || "";
+}
+
+function banner(content, kind) {
+  const el = $("banner");
+  if (!content) {
+    el.hidden = true;
+    return;
+  }
+  clear(el);
+  append(el, icon(kind === "error" ? "warn" : "info"), h("span", { class: "grow" }, content));
+  el.className = kind || "";
+  el.hidden = false;
+}
+
+function fail(e) {
+  Zotero.logError(e);
+  setStatus(String((e && e.message) || e), "err");
+  toast(String((e && e.message) || e), { kind: "err" });
+}
+
+function plural(n, one, many) {
+  return `${n} ${n === 1 ? one : many || one + "s"}`;
+}
+
+function fmtDate(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? String(iso).slice(0, 10)
+    : d.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
+}
+
+function truncate(s, n) {
+  s = String(s || "");
+  return s.length > n ? `${s.slice(0, n - 1)}…` : s;
+}
+
+function btn(label, onClick, cls, opts = {}) {
+  const b = h("button", { type: "button", class: `btn${cls ? ` ${cls}` : ""}`, disabled: opts.disabled, title: opts.title },
+    opts.icon ? icon(opts.icon) : null, label, opts.kbd ? h("kbd", null, opts.kbd) : null);
+  b.addEventListener("click", async () => {
+    if (opts.busy) b.disabled = true;
+    try {
+      await onClick(b);
+    } catch (e) {
+      fail(e);
+    }
+    if (opts.busy && b.isConnected) b.disabled = false;
+  });
+  return b;
+}
+
+function card(title, iconName, body, opts = {}) {
+  return h("section", { class: `card${opts.cls ? ` ${opts.cls}` : ""}` },
+    title ? h("div", { class: "card-head" },
+      iconName ? icon(iconName) : null, h("h3", null, title),
+      opts.sub ? h("span", { class: "sub" }, opts.sub) : null,
+      opts.right ? [h("span", { class: "grow" }), opts.right] : null) : null,
+    h("div", { class: "card-body", style: opts.bodyStyle }, body),
+    opts.foot ? h("div", { class: "card-foot" }, opts.foot) : null);
+}
+
+function field(label, control, hint) {
+  return h("div", { class: "field" }, h("label", null, label), control, hint ? h("div", { class: "hint" }, hint) : null);
+}
+
+function callout(kind, iconName, title, text, actions) {
+  return h("div", { class: `callout ${kind || ""}` }, icon(iconName),
+    h("div", { class: "callout-body" }, h("b", null, title), text ? h("p", null, text) : null),
+    actions ? h("div", { class: "row" }, actions) : null);
+}
+
+function autosizeAll(root) {
+  requestAnimationFrame(() => {
+    for (const ta of root.querySelectorAll("textarea.autosize")) autosize(ta);
+  });
+}
+
+// ====================================================================== init
+
+window.addEventListener("load", () => {
+  init().catch((e) => {
+    fail(e);
+    banner(`Could not open the review: ${e.message || e}`, "error");
+  });
+});
+
+window.addEventListener("unload", () => {
+  if (S.notifierID) Zotero.Notifier.unregisterObserver(S.notifierID);
+  if (S.config && (S.saveTimer || S.flowDirty)) saveNow();
+});
+
+async function init() {
+  const raw = (window.arguments && window.arguments[0]) || {};
+  const args = raw.wrappedJSObject || raw;
+  S.libraryID = args.libraryID;
+  S.collectionKey = args.collectionKey || null;
+  window.prismaScopeKey = `${S.libraryID}/${S.collectionKey || ""}`;
+  S.editable = A.getLibrary(S.libraryID).editable;
+  $("review-scope").textContent = A.scopeLabel(S.libraryID, S.collectionKey);
+  append($("top-buttons"),
+    iconBtn("keyboard", "Keyboard shortcuts (?)", showShortcuts),
+    iconBtn("refresh", "Reload items and tags from Zotero (F5)", () => reload().catch(fail), { cls: "reload" }));
+  document.addEventListener("keydown", onKey);
+  registerNotifier();
+
+  if (!S.editable) banner("This library is read-only: you can browse the review but not record decisions.");
+
+  const { review, duplicates } = await A.findReview(S.libraryID, S.collectionKey);
+  if (duplicates > 0) {
+    banner(`${duplicates + 1} PRISMA config notes exist for this scope; using the most recently modified one. Delete the others.`);
+  }
+  if (!review) {
+    renderCreate();
+    return;
+  }
+  S.note = review.note;
+  S.config = review.config;
+  await reload(false);
+  switchTab(firstOpenStep());
+}
+
+/** Where to land when the window opens: the first step that still needs work. */
+function firstOpenStep() {
+  if (!Core.isRegistered(S.config)) return "protocol";
+  const m = S.flow.main;
+  const o = S.flow.other;
+  if (m.taUndecided + m.taMaybe > 0) return "ta";
+  if (m.undecided + m.maybe + o.undecided + o.maybe > 0) return "ft";
+  return "report";
+}
+
+// ====================================================================== create review
+
+function sourceModeOptions(collectionKey) {
+  return [
+    { value: "subcollection", label: "One subcollection per database", sub: "PubMed/, Scopus/, … inside the review collection", disabled: !collectionKey },
+    { value: "single", label: "The whole collection is one search", sub: "Every record comes from the database you name" },
+    { value: "libraryCatalog", label: "“Library Catalog” field of each item", sub: "Filled in by imports and translators" },
+  ];
+}
+
+function renderCreate() {
+  $("steps").hidden = true;
+  for (const b of document.querySelectorAll("#top-buttons .reload")) b.hidden = true;
+  const coll = S.collectionKey ? A.getCollection(S.libraryID, S.collectionKey) : null;
+  const scopeName = coll ? coll.name : A.getLibrary(S.libraryID).name;
+  const subcols = coll ? coll.getChildCollections(false, false).map((c) => c.name) : [];
+  let mode = coll ? (subcols.length ? "subcollection" : "single") : "libraryCatalog";
+
+  const name = h("input", { type: "text", value: `${scopeName} systematic review` });
+  const code = h("input", { type: "text", value: Core.slugCode(scopeName), style: "width:220px" });
+  const single = h("input", { type: "text", placeholder: "e.g. Scopus" });
+  const singleField = field("Database name", single, "Shown as the source in the PRISMA diagram. You can change it later.");
+  singleField.hidden = mode !== "single";
+  const modeDD = dropdown({
+    value: mode, cls: "full", options: sourceModeOptions(S.collectionKey),
+    onChange: (v) => { mode = v; singleField.hidden = v !== "single"; },
+  });
+  const err = h("div", { class: "err small" });
+
+  const create = btn("Create review", async () => {
+    err.textContent = "";
+    const c = code.value.trim();
+    if (!Core.isValidCode(c)) {
+      err.textContent = "Code: 1–24 characters, lowercase letters, digits and dashes, starting with a letter or digit.";
+      return;
+    }
+    const all = await A.findReviews(S.libraryID);
+    if (all.some((r) => r.config.code === c)) {
+      err.textContent = `Code “${c}” is already used by another review in this library.`;
+      return;
+    }
+    const config = Core.normalizeConfig(Core.defaultConfig({ name: name.value.trim(), code: c, collectionKey: S.collectionKey }));
+    config.sourceMode = mode;
+    config.singleSource = single.value.trim();
+    S.config = config;
+    S.note = await A.saveReview(S.libraryID, config, null, null);
+    if (Zotero.PrismaPipeline) Zotero.PrismaPipeline.invalidate(S.libraryID);
+    for (const b of document.querySelectorAll("#top-buttons .reload")) b.hidden = false;
+    await reload(false);
+    switchTab("protocol");
+    toast("Review created. Start by writing and registering the protocol.");
+  }, "primary", { disabled: !S.editable, busy: true });
+
+  const arrow = () => icon("right");
+  const main = clear($("main"));
+  append(main, h("div", { class: "create" }, card(null, null, [
+    h("h2", null, "Start a systematic review"),
+    h("p", { class: "muted" },
+      "Runs the PRISMA 2020 pipeline on ", h("b", null, scopeName),
+      ". The review’s settings and protocol live in a note inside this ", S.collectionKey ? "collection" : "library",
+      "; each screening decision is a tag on the item, so everything syncs with Zotero."),
+    h("div", { class: "flow-preview" },
+      pill("Protocol", "acc"), arrow(), pill("Sources"), arrow(), pill("Deduplication"), arrow(),
+      pill("Title/abstract"), arrow(), pill("Full text"), arrow(), pill("Report")),
+    field("Review title", name),
+    field("Review code", code, "Tag namespace, e.g. prisma:<code>:ta=include. It cannot be changed later."),
+    field("Where do the records come from?", modeDD,
+      S.collectionKey
+        ? (subcols.length ? `Subcollections found: ${subcols.join(", ")}.` : "No subcollections yet. If you ran several searches, import each into its own subcollection.")
+        : "Library-wide reviews use the “Library Catalog” field."),
+    singleField,
+    h("div", { class: "row", style: "margin-top:18px" }, create, err),
+  ])));
+}
+
+// ====================================================================== data
+
+async function reload(render = true) {
+  if (!S.config) return;
+  setStatus("Loading records…");
+  S.records = await A.loadRecords(S.config, S.libraryID);
+  S.byId = new Map(S.records.map((r) => [r.id, r]));
+  S.scopeCollectionIDs = scopeCollectionIDs();
+  if (syncSources()) scheduleSave();
+  for (const st of ["ta", "ft"]) {
+    S.view[st].order = [];
+    S.view[st].picker = null;
+  }
+  S.dedup.groups = null;
+  if ($("banner").dataset.stale) {
+    delete $("banner").dataset.stale;
+    banner(null);
+  }
+  $("review-title").textContent = S.config.name;
+  document.title = `PRISMA — ${S.config.name}`;
+  $("steps").hidden = false;
+  recompute();
+  if (render) renderTab();
+  setStatus(`${plural(S.records.length, "record")} loaded`);
+}
+
+function scopeCollectionIDs() {
+  const ids = new Set();
+  if (!S.collectionKey) return ids;
+  const walk = (c) => {
+    ids.add(c.id);
+    for (const child of c.getChildCollections(false, false)) walk(child);
+  };
+  walk(A.getCollection(S.libraryID, S.collectionKey));
+  return ids;
+}
+
+/** Make sure every source seen in the data has a config entry. Returns true if config changed. */
+function syncSources() {
+  let changed = false;
+  for (const r of S.records) {
+    for (const s of Core.effectiveSources(r)) {
+      if (!S.config.sources[s]) {
+        S.config.sources[s] = { type: Core.guessSourceType(s), reported: null, date: "", query: "" };
+        changed = true;
+      }
+    }
+  }
+  return changed;
+}
+
+function recompute() {
+  S.flow = Core.computeFlow(S.records, S.config);
+  const m = S.flow.main;
+  const o = S.flow.other;
+  $("pipeline").textContent = [
+    `Identified ${m.identified + o.identified}`,
+    `duplicates ${m.duplicates}`,
+    `screened ${m.screened - m.taUndecided - m.taMaybe}/${m.screened}`,
+    `full text ${m.assessed + o.assessed}`,
+    `included ${S.flow.included.studies} studies / ${S.flow.included.reports} reports`,
+  ].join(" · ");
+  renderSteps();
+}
+
+function scheduleSave() {
+  if (!S.editable) return;
+  clearTimeout(S.saveTimer);
+  const el = $("save-state");
+  el.textContent = "Unsaved changes";
+  el.classList.add("dirty");
+  S.saveTimer = setTimeout(() => saveNow(), 800);
+}
+
+async function saveNow() {
+  clearTimeout(S.saveTimer);
+  S.saveTimer = null;
+  if (!S.editable || !S.config) return;
+  try {
+    S.note = await A.saveReview(S.libraryID, S.config, S.flow, S.note);
+    S.flowDirty = false;
+    if (Zotero.PrismaPipeline) Zotero.PrismaPipeline.invalidate(S.libraryID);
+    const el = $("save-state");
+    if (el) {
+      el.textContent = `Saved ${new Date().toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}`;
+      el.classList.remove("dirty");
+    }
+  } catch (e) {
+    fail(e);
+  }
+}
+
+async function decide(ids, fields) {
+  if (!S.editable) {
+    toast("This library is read-only.", { kind: "err" });
+    return false;
+  }
+  try {
+    await A.applyFields(ids, S.config.code, fields);
+  } catch (e) {
+    fail(e);
+    return false;
+  }
+  for (const id of ids) {
+    const r = S.byId.get(id);
+    if (r) A.refreshRecord(r, S.config);
+  }
+  recompute();
+  S.flowDirty = true;
+  return true;
+}
+
+// ---------------------------------------------------------------------- notifier
+
+function registerNotifier() {
+  S.notifierID = Zotero.Notifier.registerObserver({
+    notify: (event, type, ids) => {
+      try {
+        onNotify(event, type, ids);
+      } catch (e) {
+        Zotero.logError(e);
+      }
+    },
+  }, ["item", "collection-item"], "prismaReview");
+}
+
+function onNotify(event, type, ids) {
+  if (!S.config) return;
+  if (type === "collection-item") {
+    // ids are "collectionID-itemID"; only regular items entering/leaving scope collections matter
+    if (!S.collectionKey) return;
+    for (const pair of ids) {
+      const [cid, iid] = String(pair).split("-").map(Number);
+      const item = Zotero.Items.get(iid);
+      if (item && item.isRegularItem() && S.scopeCollectionIDs.has(cid)) {
+        markStale();
+        return;
+      }
+    }
+    return;
+  }
+  let touched = false;
+  for (const id of ids) {
+    if (S.byId.has(id)) {
+      if (event === "modify") {
+        A.refreshRecord(S.byId.get(id), S.config);
+        touched = true;
+      } else if (event === "trash" || event === "delete") {
+        markStale();
+      }
+      continue;
+    }
+    const item = Zotero.Items.get(id);
+    if (item && item.parentItemID && S.byId.has(item.parentItemID)) {
+      A.refreshRecord(S.byId.get(item.parentItemID), S.config);
+      touched = true;
+    } else if (event === "add" && item && item.isRegularItem() && item.libraryID === S.libraryID && !S.collectionKey) {
+      markStale();
+    }
+  }
+  if (touched) {
+    clearTimeout(S.rerenderTimer);
+    S.rerenderTimer = setTimeout(() => {
+      recompute();
+      softRefresh();
+    }, 200);
+  }
+}
+
+function markStale() {
+  const b = $("banner");
+  if (b.dataset.stale) return;
+  banner(["Items were added to or removed from this scope. ", h("button", { type: "button", class: "btn sm", onclick: () => reload().catch(fail) }, "Reload")]);
+  b.dataset.stale = "1";
+}
+
+/** Refresh after outside changes without losing the screener's place or a field being typed in. */
+function softRefresh() {
+  if ((S.tab === "ta" || S.tab === "ft") && Core.isRegistered(S.config)) refreshScreen(S.tab);
+  else if (S.tab === "report") renderTab();
+}
+
+// ====================================================================== shell
+
+function stepInfo(id) {
+  const f = S.flow;
+  const m = f.main;
+  const o = f.other;
+  const c = S.config;
+  const reg = Core.isRegistered(c);
+  switch (id) {
+    case "protocol":
+      return {
+        done: reg && !S.protoEdit,
+        sub: S.protoEdit ? "Amending…" : reg ? `Registered ${fmtDate(c.protocol.registeredAt)}` : "Draft · not registered",
+      };
+    case "sources": {
+      const n = m.databases.length + m.registers.length + o.sources.length;
+      return { sub: `${m.identified + o.identified} records · ${plural(n, "source")}` };
+    }
+    case "dedup":
+      return { sub: `${m.duplicates} removed` };
+    case "ta": {
+      const open = m.taUndecided + m.taMaybe;
+      return { locked: !reg, done: reg && m.screened > 0 && !open, sub: reg ? `${m.screened - open}/${m.screened} screened` : "Locked" };
+    }
+    case "ft": {
+      const sought = m.sought + o.sought;
+      const open = m.undecided + m.maybe + o.undecided + o.maybe;
+      return { locked: !reg, done: reg && sought > 0 && !open && !m.taUndecided && !m.taMaybe, sub: reg ? `${sought - open}/${sought} decided` : "Locked" };
+    }
+    case "report":
+      return { done: f.complete, sub: f.complete ? "Complete" : plural(f.warnings.length, "open item") };
+    default:
+      return {};
+  }
+}
+
+function renderSteps() {
+  const nav = $("steps");
+  if (!nav || !S.config || !S.flow) return;
+  clear(nav);
+  STEPS.forEach((st, i) => {
+    const info = stepInfo(st.id);
+    const b = h("button", {
+      type: "button",
+      class: `step${S.tab === st.id ? " active" : ""}${info.done ? " done" : ""}${info.locked ? " locked" : ""}`,
+      dataset: { tab: st.id },
+      title: `${st.label} (Ctrl+${i + 1})`,
+    },
+    h("span", { class: "step-dot" }, info.locked ? icon("lock") : info.done ? icon("check") : String(i + 1)),
+    h("span", { class: "step-text" }, h("span", { class: "step-label" }, st.label), h("span", { class: "step-sub" }, info.sub || "")));
+    b.addEventListener("click", () => switchTab(st.id));
+    nav.append(b);
+    if (i < STEPS.length - 1) nav.append(h("span", { class: `step-line${info.done ? " done" : ""}` }));
+  });
+}
+
+function switchTab(tab) {
+  if (!S.config) return;
+  closePop();
+  S.tab = tab;
+  renderSteps();
+  renderTab();
+}
+
+function renderTab() {
+  if (!S.config) return;
+  closePop();
+  const main = clear($("main"));
+  main.scrollTop = 0;
+  try {
+    switch (S.tab) {
+      case "protocol": renderProtocol(main); break;
+      case "sources": renderSources(main); break;
+      case "dedup": renderDedup(main); break;
+      case "ta":
+      case "ft": renderScreen(main, S.tab); break;
+      case "report": renderReport(main); break;
+    }
+  } catch (e) {
+    fail(e);
+  }
+}
+
+// ====================================================================== protocol
+
+const LIST_META = {
+  RQ: { key: "rqs", add: "Add research question", ph: "e.g. Which methods have been used to …, and how were they evaluated?", cls: "rqs" },
+  IC: { key: "include", add: "Add inclusion criterion", ph: "e.g. Peer-reviewed journal or conference paper", cls: "include" },
+  EC: { key: "exclude", add: "Add exclusion criterion", ph: "e.g. Not written in English", cls: "exclude" },
+};
+
+function protoTarget() {
+  return S.protoEdit ? S.protoEdit.draft : S.config.protocol;
+}
+
+function protocolEditable() {
+  return S.editable && (!Core.isRegistered(S.config) || !!S.protoEdit);
+}
+
+function criteriaUsage() {
+  const use = new Map();
+  for (const r of S.records) {
+    for (const id of [...r.decision.taReasons, ...r.decision.ftReasons]) use.set(id, (use.get(id) || 0) + 1);
+  }
+  return use;
+}
+
+/** A protocol edit happened. Drafts save on their own; amendments wait for "Save amendment". */
+function protoChanged(rerenderSteps) {
+  if (!S.protoEdit) scheduleSave();
+  if (rerenderSteps) renderSteps();
+  // keep the registration checklist live without re-rendering (and unfocusing) the fields
+  const reg = $("reg-card");
+  if (reg && !Core.isRegistered(S.config)) reg.replaceWith(draftRegistrationCard());
+}
+
+function draftRegistrationCard() {
+  const probs = Core.protocolProblems(S.config);
+  const el = card("Registration", "shield", [
+    probs.length
+      ? h("ul", { class: "checklist" }, probs.map((x) => h("li", null, icon("warn"), x)))
+      : h("p", { class: "muted" }, "Ready to register. Registering records today’s date; later changes become dated amendments with a reason."),
+  ], {
+    foot: [
+      h("span", { class: "grow hint" }, "Title/abstract and full-text screening stay locked until the protocol is registered."),
+      btn("Register protocol", registerProtocol, "primary", { icon: "shield", disabled: probs.length > 0 || !S.editable }),
+    ],
+  });
+  el.id = "reg-card";
+  return el;
+}
+
+function renumberList(p, prefix) {
+  const key = LIST_META[prefix].key;
+  p[key].forEach((x, i) => { x.id = `${prefix}${i + 1}`; });
+  p.seq[prefix] = p[key].length;
+}
+
+function addRow(prefix) {
+  const p = protoTarget();
+  const list = p[LIST_META[prefix].key];
+  const id = Core.isRegistered(S.config) ? Core.nextProtocolId(p, prefix) : `${prefix}${list.length + 1}`;
+  list.push({ id, text: "" });
+  if (!Core.isRegistered(S.config)) p.seq[prefix] = list.length;
+  protoChanged(true);
+  renderTab();
+  const ta = document.querySelector(`textarea[data-crit="${id}"]`);
+  if (ta) ta.focus();
+}
+
+function removeRow(prefix, id) {
+  const p = protoTarget();
+  const key = LIST_META[prefix].key;
+  p[key] = p[key].filter((x) => x.id !== id);
+  const usage = criteriaUsage();
+  // Draft IDs stay compact (RQ1..n), unless a decision already cites one of them.
+  if (!Core.isRegistered(S.config) && !p[key].some((x) => usage.get(x.id))) renumberList(p, prefix);
+  protoChanged(true);
+  renderTab();
+}
+
+function listEditor(prefix, editable, usage) {
+  const meta = LIST_META[prefix];
+  const list = protoTarget()[meta.key];
+  const wrap = h("div", { class: "crit-list" });
+  if (!list.length && !editable) wrap.append(h("div", { class: "crit-empty" }, "None."));
+  for (const x of list) {
+    const used = usage.get(x.id) || 0;
+    let body;
+    if (editable) {
+      body = h("textarea", { class: "autosize", rows: "1", placeholder: meta.ph, dataset: { crit: x.id } }, x.text);
+      body.addEventListener("input", () => {
+        x.text = body.value;
+        autosize(body);
+        protoChanged(false);
+      });
+      body.addEventListener("change", () => {
+        x.text = body.value.replace(/\s+/g, " ").trim();
+        protoChanged(true);
+      });
+      body.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && !e.shiftKey) {
+          e.preventDefault();
+          x.text = body.value.replace(/\s+/g, " ").trim();
+          addRow(prefix);
+        }
+      });
+    } else {
+      body = h("div", { class: "crit-static" }, x.text || h("span", { class: "faint" }, "(empty)"));
+    }
+    wrap.append(h("div", { class: "crit-row" },
+      h("span", { class: `crit-id ${meta.cls}` }, x.id),
+      body,
+      used ? h("span", { class: "crit-used", title: "Decisions citing this criterion" }, `cited ${used}×`) : null,
+      editable ? iconBtn("trash", used ? `Cited by ${plural(used, "decision")}: reword it instead of removing it` : "Remove", () => removeRow(prefix, x.id), { disabled: used > 0 }) : null));
+  }
+  if (editable) {
+    wrap.append(h("div", null, h("button", { type: "button", class: "btn ghost sm", onclick: () => addRow(prefix) }, icon("plus"), meta.add)));
+  }
+  return wrap;
+}
+
+function renderProtocol(main) {
+  const c = S.config;
+  const p = protoTarget();
+  const registered = Core.isRegistered(c);
+  const editable = protocolEditable();
+  const usage = criteriaUsage();
+  const page = h("div", { class: "page narrow" });
+
+  const status = registered
+    ? (S.protoEdit ? pill("Amending", "maybe", "edit") : pill(`Registered ${fmtDate(c.protocol.registeredAt)}`, "inc", "check"))
+    : pill("Draft · not registered", "", "edit");
+  page.append(h("div", { class: "page-head" },
+    h("div", null,
+      h("h2", null, "Review protocol"),
+      h("p", { class: "lead" }, "Write and register the research questions and the eligibility criteria before screening. Every include or exclude decision cites these criteria, so the audit trail matches the protocol.")),
+    status));
+
+  if (S.protoEdit) {
+    page.append(callout("warn", "edit", "Amending the registered protocol",
+      `Reason: ${S.protoEdit.note} — nothing is saved until you save the amendment. Criteria cited by decisions can be reworded, not removed.`,
+      [btn("Discard", discardAmendment), btn("Save amendment", saveAmendment, "primary", { icon: "check" })]));
+  }
+
+  const nameIn = h("input", { type: "text", value: c.name, disabled: !S.editable });
+  nameIn.addEventListener("change", () => {
+    c.name = nameIn.value.trim() || c.name;
+    $("review-title").textContent = c.name;
+    document.title = `PRISMA — ${c.name}`;
+    scheduleSave();
+  });
+  let objective;
+  let registry;
+  if (editable) {
+    objective = h("textarea", { class: "autosize", rows: "2", placeholder: "e.g. To map the methods used for … in …, and how they were evaluated." }, p.objective);
+    objective.addEventListener("input", () => { p.objective = objective.value; autosize(objective); protoChanged(false); });
+    registry = h("input", { type: "text", value: p.registry, placeholder: "e.g. OSF 10.17605/OSF.IO/XXXXX or PROSPERO CRD42…" });
+    registry.addEventListener("change", () => { p.registry = registry.value.trim(); protoChanged(false); });
+  } else {
+    objective = h("div", { class: "crit-static" }, p.objective.trim() || h("span", { class: "faint" }, "(none)"));
+    registry = h("div", { class: "crit-static" }, p.registry || h("span", { class: "faint" }, "(none)"));
+  }
+
+  page.append(card("Review", "book", [
+    field("Title", nameIn),
+    field("Objective", objective, editable ? "What the review sets out to answer, in one or two sentences." : null),
+    field("External registration (optional)", registry, editable ? "PROSPERO, OSF or another registry record, if the protocol is also registered there." : null),
+  ]));
+  page.append(card("Research questions", "question", [listEditor("RQ", editable, usage)], { sub: "RQ1, RQ2… are listed in the report and the review note." }));
+  page.append(h("div", { class: "grid2", style: "margin-bottom:16px" },
+    card("Inclusion criteria", null, [h("p", { class: "hint" }, "Cited when you include a record (pick every one it meets)."), listEditor("IC", editable, usage)], { cls: "accent-inc" }),
+    card("Exclusion criteria", null, [h("p", { class: "hint" }, "Cited when you exclude. The first one picked is the primary reason in the PRISMA diagram."), listEditor("EC", editable, usage)], { cls: "accent-exc" })));
+
+  if (!registered) {
+    page.append(draftRegistrationCard());
+  } else if (!S.protoEdit) {
+    const am = c.protocol.amendments;
+    page.append(card("Registration", "shield", [
+      h("p", null, h("b", null, `Registered ${fmtDate(c.protocol.registeredAt)}`), c.protocol.registry ? ` · ${c.protocol.registry}` : ""),
+      am.length
+        ? h("ul", { class: "timeline" }, am.map((a) => h("li", null,
+          h("span", { class: "when" }, fmtDate(a.at)),
+          h("div", null, h("div", null, a.note), a.changes.length ? h("div", { class: "hint" }, a.changes.join(" · ")) : null))))
+        : h("p", { class: "hint" }, "No amendments."),
+    ], {
+      foot: [
+        h("span", { class: "grow" }),
+        btn("Export (Markdown)", exportProtocol, null, { icon: "download" }),
+        btn("Amend protocol…", startAmendment, null, { icon: "edit", disabled: !S.editable }),
+        btn("Go to screening", () => switchTab("ta"), "primary", { icon: "right" }),
+      ],
+    }));
+  }
+  main.append(page);
+  autosizeAll(page);
+}
+
+async function registerProtocol() {
+  const c = S.config;
+  for (const key of Object.values(Core.PROTOCOL_LISTS)) {
+    for (const x of c.protocol[key]) x.text = x.text.replace(/\s+/g, " ").trim();
+  }
+  const probs = Core.protocolProblems(c);
+  if (probs.length) {
+    toast(probs[0], { kind: "err" });
+    renderTab();
+    return;
+  }
+  const ok = await modal({
+    title: "Register the protocol?",
+    body: [
+      h("p", null, "This records today’s date as the registration date and unlocks title/abstract and full-text screening."),
+      h("p", null, "After that, research questions and criteria change only through a dated amendment with a reason, which the report lists."),
+    ],
+    confirmLabel: "Register protocol",
+  });
+  if (!ok) return;
+  c.protocol.registeredAt = new Date().toISOString();
+  recompute();
+  await saveNow();
+  renderTab();
+  toast("Protocol registered. Screening is unlocked.", { kind: "include", action: { label: "Start screening", onClick: () => switchTab("ta") } });
+}
+
+async function startAmendment() {
+  const ta = h("textarea", { rows: "3", placeholder: "e.g. Pilot screening showed IC2 was ambiguous; reworded it to …" });
+  const ok = await modal({
+    title: "Amend the registered protocol",
+    body: [
+      h("p", null, "Say why the protocol changes. The reason, the date and the list of changed items go into the amendment log, the review note and the exported protocol."),
+      h("label", { class: "label" }, "Reason for the amendment"),
+      ta,
+    ],
+    confirmLabel: "Start amending",
+    focus: ta,
+    validate: () => (ta.value.trim() ? null : "A reason is required."),
+  });
+  if (!ok) return;
+  const snapshot = JSON.stringify(S.config.protocol);
+  S.protoEdit = { note: ta.value.trim(), before: JSON.parse(snapshot), draft: JSON.parse(snapshot) };
+  renderSteps();
+  renderTab();
+}
+
+async function saveAmendment() {
+  const e = S.protoEdit;
+  for (const key of Object.values(Core.PROTOCOL_LISTS)) {
+    for (const x of e.draft[key]) x.text = x.text.replace(/\s+/g, " ").trim();
+  }
+  e.draft.objective = e.draft.objective.trim();
+  const probs = Core.protocolProblems(Object.assign({}, S.config, { protocol: e.draft }));
+  if (probs.length) {
+    toast(probs[0], { kind: "err" });
+    renderTab();
+    return;
+  }
+  const changes = Core.protocolDiff(e.before, e.draft);
+  S.protoEdit = null;
+  if (!changes.length) {
+    toast("Nothing changed, so no amendment was recorded.");
+  } else {
+    e.draft.amendments.push({ at: new Date().toISOString(), note: e.note, changes });
+    S.config.protocol = e.draft;
+    recompute();
+    await saveNow();
+    toast(`Amendment saved: ${changes.join(", ")}`, { kind: "include" });
+  }
+  renderSteps();
+  renderTab();
+}
+
+function discardAmendment() {
+  S.protoEdit = null;
+  renderSteps();
+  renderTab();
+}
+
+// ====================================================================== sources
+
+const SOURCE_TYPE_OPTIONS = [
+  { value: "database", label: "Database", sub: "Title/abstract screening" },
+  { value: "register", label: "Register", sub: "Title/abstract screening" },
+  { value: "website", label: "Website", sub: "Other methods: straight to full text" },
+  { value: "organisation", label: "Organisation", sub: "Other methods: straight to full text" },
+  { value: "citation", label: "Citation searching", sub: "Other methods: straight to full text" },
+  { value: "other", label: "Other", sub: "Other methods: straight to full text" },
+];
+
+const MODE_HINT = {
+  subcollection: "Each subcollection of the review collection is one source (PubMed/, Scopus/, …). Records in two subcollections count as one duplicate.",
+  single: "Every record in the review collection comes from the one search named below.",
+  libraryCatalog: "The source is read from each item’s “Library Catalog” field.",
+};
+
+function statCards() {
+  const m = S.flow.main;
+  const o = S.flow.other;
+  const ftTotal = m.sought + o.sought;
+  const ftDone = m.included + m.excluded + m.notRetrieved + o.included + o.excluded + o.notRetrieved;
+  const stat = (label, value, sub, cls) => h("div", { class: `stat${cls ? ` ${cls}` : ""}` },
+    h("div", { class: "stat-label" }, label), h("div", { class: "stat-value" }, value), h("div", { class: "stat-sub" }, sub));
+  return h("div", { class: "stats" },
+    stat("Identified", String(m.identified + o.identified), `${m.identified} databases/registers · ${o.identified} other`),
+    stat("Removed", String(m.duplicates + m.automation + m.otherRemoved), `${m.duplicates} duplicates`, "maybe"),
+    stat("Title/abstract", [String(m.screened - m.taUndecided - m.taMaybe), h("small", null, ` / ${m.screened}`)], `${m.taExcluded} excluded · ${m.taMaybe} maybe`),
+    stat("Full text", [String(ftDone), h("small", null, ` / ${ftTotal}`)], `${m.excluded + o.excluded} excluded · ${m.notRetrieved + o.notRetrieved} not retrieved`, "exc"),
+    stat("Included", String(S.flow.included.studies), `studies · ${S.flow.included.reports} reports`, "inc"));
+}
+
+function setSourceMode(v) {
+  S.config.sourceMode = v;
+  scheduleSave();
+  reload().catch(fail);
+}
+
+function renderSources(main) {
+  const c = S.config;
+  const f = S.flow;
+  const m = f.main;
+  const page = h("div", { class: "page" });
+  page.append(h("div", { class: "page-head" }, h("div", null,
+    h("h2", null, "Sources"),
+    h("p", { class: "lead" }, "Where each record came from (PRISMA “Identification”). Record the hit count and the search string of every database so the report can show them."))));
+  page.append(statCards());
+
+  const unassigned = S.records.filter((r) => Core.effectiveSources(r).includes(Core.UNASSIGNED)).length;
+  if (unassigned) {
+    page.append(callout("warn", "warn", `${plural(unassigned, "record")} ${unassigned === 1 ? "has" : "have"} no source`,
+      c.sourceMode === "subcollection"
+        ? "They sit directly in the review collection, not in a source subcollection. Move them into one subcollection per database, or, if they all came from one search, treat the collection as one search."
+        : "Their “Library Catalog” field is empty. Fill it in Zotero, or choose another way to attribute sources.",
+      [btn("Treat collection as one search", () => setSourceMode("single"), "primary", { disabled: !S.editable })]));
+  }
+
+  const modeDD = dropdown({ value: c.sourceMode, options: sourceModeOptions(c.collectionKey), onChange: setSourceMode, disabled: !S.editable, cls: "full" });
+  const singleIn = h("input", { type: "text", value: c.singleSource, placeholder: "e.g. Scopus", disabled: !S.editable });
+  singleIn.addEventListener("change", () => {
+    const old = c.singleSource || "Database search";
+    c.singleSource = singleIn.value.trim();
+    const nu = c.singleSource || "Database search";
+    if (old !== nu && c.sources[old] && !c.sources[nu]) {
+      c.sources[nu] = c.sources[old];
+      delete c.sources[old];
+    }
+    scheduleSave();
+    reload().catch(fail);
+  });
+  const subToggle = toggle({
+    checked: c.includeSubcollections, label: "Include items in subcollections", disabled: !S.editable,
+    onChange: (v) => { c.includeSubcollections = v; scheduleSave(); reload().catch(fail); },
+  });
+  page.append(h("div", { class: "grid2", style: "margin-bottom:16px" },
+    card("Where records come from", "database", [
+      field("Source attribution", modeDD, MODE_HINT[c.sourceMode]),
+      c.sourceMode === "single" ? field("Database name", singleIn, "Shown as the source in the PRISMA diagram.") : null,
+      c.collectionKey && c.sourceMode !== "subcollection" ? subToggle : null,
+    ]),
+    card("Where decisions are stored", "zotero", [
+      h("p", { class: "muted" }, "Each decision is a tag on the Zotero item, so it syncs and can be filtered in the tag selector:"),
+      h("p", { class: "row" }, h("code", null, `${Core.tagPrefix(c.code)}ta=include`), h("code", null, `${Core.tagPrefix(c.code)}ft-reason=EC2`)),
+      h("p", { class: "hint" }, "To move one item to another source, add the tag ", h("code", null, `${Core.tagPrefix(c.code)}src=<Source name>`), "."),
+    ])));
+
+  // sources table
+  const counts = new Map();
+  for (const e of [...m.databases, ...m.registers, ...f.other.sources]) counts.set(e.name, e.n);
+  for (const name of Object.keys(c.sources)) if (!counts.has(name)) counts.set(name, 0);
+  const tbody = h("tbody");
+  for (const [name, n] of [...counts.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+    const cfg = c.sources[name] || (c.sources[name] = { type: Core.guessSourceType(name), reported: null, date: "", query: "" });
+    const typeDD = dropdown({
+      value: cfg.type, cls: "sm", options: SOURCE_TYPE_OPTIONS, disabled: !S.editable,
+      onChange: (v) => { cfg.type = v; recompute(); scheduleSave(); renderTab(); },
+    });
+    const rep = h("input", { type: "number", class: "input-num", min: "0", step: "1", value: cfg.reported == null ? "" : String(cfg.reported), placeholder: "—", disabled: !S.editable });
+    rep.addEventListener("change", () => {
+      const v = rep.value.trim() === "" ? null : Math.max(0, Math.floor(Number(rep.value)));
+      cfg.reported = Number.isFinite(v) ? v : null;
+      recompute();
+      scheduleSave();
+      renderTab();
+    });
+    const date = h("input", { type: "text", class: "input-date", value: cfg.date || "", placeholder: "YYYY-MM-DD", disabled: !S.editable });
+    date.addEventListener("change", () => { cfg.date = date.value.trim(); scheduleSave(); });
+    const open = S.openQuery.has(name);
+    const qBtn = h("button", { type: "button", class: "btn sm ghost", onclick: () => { if (open) S.openQuery.delete(name); else S.openQuery.add(name); renderTab(); } },
+      icon(cfg.query ? "edit" : "plus"), cfg.query ? "Search string" : "Add search string");
+    const mismatch = cfg.reported != null && cfg.reported !== n;
+    tbody.append(h("tr", null,
+      h("td", null, h("div", { class: "source-name" }, name),
+        name === Core.UNASSIGNED ? h("div", { class: "small warn" }, "Records outside every source") : null),
+      h("td", null, typeDD),
+      h("td", { class: "num" }, h("b", { class: mismatch ? "warn" : "", title: mismatch ? "Differs from the count reported by the search" : null }, String(n))),
+      h("td", { class: "num" }, rep),
+      h("td", null, date),
+      h("td", null, qBtn)));
+    if (open) {
+      const q = h("textarea", { rows: "3", placeholder: "Paste the exact search string as run, e.g. TITLE-ABS-KEY(…)", disabled: !S.editable }, cfg.query || "");
+      q.addEventListener("change", () => { cfg.query = q.value; scheduleSave(); });
+      tbody.append(h("tr", { class: "query-row" }, h("td", { colspan: "6" }, q)));
+    }
+  }
+  page.append(card("Sources", "layers", [
+    h("table", { class: "data" },
+      h("thead", null, h("tr", null, h("th", null, "Source"), h("th", null, "Type"), h("th", { class: "num" }, "In Zotero"),
+        h("th", { class: "num" }, "Reported by search"), h("th", null, "Searched on"), h("th", null, ""))),
+      counts.size ? tbody : h("tbody", null, h("tr", null, h("td", { colspan: "6", class: "muted" }, "No records in scope yet.")))),
+  ], {
+    bodyStyle: "padding:8px 0 4px",
+    foot: [h("span", { class: "hint" }, "Databases and registers go through title/abstract screening. Websites, organisations and citation searching go straight to full-text retrieval, as in the PRISMA 2020 template. An item in two source subcollections counts as two records identified and one duplicate removed.")],
+  }));
+
+  page.append(card("Removed before screening", "layers", [
+    h("table", { class: "data" }, h("tbody", null,
+      h("tr", null, h("td", null, "Duplicates merged in Zotero (item in two or more sources)"), h("td", { class: "num" }, String(m.duplicatesMerged))),
+      h("tr", null, h("td", null, "Duplicates tagged in Deduplication"), h("td", { class: "num" }, String(m.duplicatesTagged))),
+      h("tr", null, h("td", null, "Marked ineligible by automation tools"), h("td", { class: "num" }, String(m.automation))),
+      h("tr", null, h("td", null, "Removed for other reasons"), h("td", { class: "num" }, String(m.otherRemoved))))),
+  ], { bodyStyle: "padding:4px 0" }));
+  main.append(page);
+}
+
+// ====================================================================== dedup
+
+function renderDedup(main) {
+  const page = h("div", { class: "page" });
+  main.append(page);
+  const candidates = S.records.filter((r) => Core.classify(r, S.config).origin === "main" && !Core.removedAs(r.decision));
+  const tagged = S.records.filter((r) => r.decision.dup);
+
+  const scan = () => {
+    const t0 = Date.now();
+    S.dedup.groups = Core.findDuplicateGroups(candidates);
+    S.dedup.keep = new Map(S.dedup.groups.map((g, i) => [i, g.keepId]));
+    S.dedup.skip = new Set();
+    S.dedup.limit = 150;
+    setStatus(`Duplicate scan: ${plural(S.dedup.groups.length, "group")} in ${Date.now() - t0} ms`);
+    renderTab();
+  };
+  page.append(h("div", { class: "page-head" },
+    h("div", null,
+      h("h2", null, "Deduplication"),
+      h("p", { class: "lead" },
+        `Scans ${plural(candidates.length, "record")} from databases and registers. Matches on the same DOI, the same PMID, or the same normalised title with a year within ±1. Records with different DOIs are never grouped on title alone. Duplicates get the tag `,
+        h("code", null, `${Core.tagPrefix(S.config.code)}dup`), "; nothing is deleted.")),
+    btn("Find duplicates", scan, "primary", { icon: "search" })));
+  page.append(callout("info", "info", "Prefer Zotero’s own merge?",
+    "Zotero’s “Duplicate Items” view with “Merge” works too: with subcollection sources the merged item keeps every source membership, so the duplicate counts stay correct."));
+
+  const groups = S.dedup.groups;
+  if (groups) {
+    const toTag = () => {
+      const ids = [];
+      groups.forEach((g, i) => {
+        if (S.dedup.skip.has(i)) return;
+        const keep = S.dedup.keep.get(i);
+        for (const id of g.ids) if (id !== keep) ids.push(id);
+      });
+      return ids;
+    };
+    const n = toTag().length;
+    const apply = btn(`Tag ${plural(n, "duplicate")}`, async () => {
+      const ids = toTag();
+      if (await decide(ids, { dup: true })) {
+        toast(`Tagged ${plural(ids.length, "duplicate")}.`);
+        S.dedup.groups = null;
+        renderTab();
+      }
+    }, "primary", { disabled: !n || !S.editable, busy: true });
+    const list = h("div");
+    groups.slice(0, S.dedup.limit).forEach((g, i) => list.append(dedupGroup(g, i)));
+    if (groups.length > S.dedup.limit) {
+      list.append(h("div", { class: "row" }, btn(`Show more (${groups.length - S.dedup.limit} hidden)`, () => { S.dedup.limit += 150; renderTab(); })));
+    }
+    page.append(card(groups.length ? `${plural(groups.length, "group")} found` : "No duplicates found", "layers",
+      groups.length
+        ? [h("p", { class: "hint" }, "Pick the record to keep in each group. The default is the most complete one: DOI, abstract, attached file, then the earliest added. Untick a group that is not a real duplicate."), list]
+        : h("p", { class: "muted" }, "Nothing to tag."),
+      { right: groups.length ? h("div", { class: "row" }, btn("All", () => { S.dedup.skip.clear(); renderTab(); }, "sm"), btn("None", () => { groups.forEach((g, i) => S.dedup.skip.add(i)); renderTab(); }, "sm"), apply) : null }));
+  }
+
+  const untagAll = btn("Un-tag all", async () => {
+    const ok = await modal({ title: "Remove all duplicate tags?", body: h("p", null, `${plural(tagged.length, "record")} will go back into title/abstract screening.`), confirmLabel: "Un-tag all", danger: true });
+    if (ok && (await decide(tagged.map((r) => r.id), { dup: false }))) renderTab();
+  }, "sm", { disabled: !tagged.length || !S.editable });
+  const tbody = h("tbody");
+  for (const r of tagged.slice(0, 500)) {
+    tbody.append(h("tr", null,
+      h("td", null, h("div", null, r.title || "(untitled)"), h("div", { class: "hint" }, [r.creators, r.year, Core.effectiveSources(r).join(", ")].filter(Boolean).join(" · "))),
+      h("td", { class: "small muted" }, r.doi || ""),
+      h("td", { class: "num" }, btn("Un-tag", async () => { if (await decide([r.id], { dup: false })) renderTab(); }, "sm", { disabled: !S.editable }))));
+  }
+  page.append(card(`Tagged duplicates (${tagged.length})`, "copy",
+    tagged.length ? h("table", { class: "data" }, tbody) : h("p", { class: "muted", style: "padding:0 18px" }, "None yet."),
+    { right: untagAll, bodyStyle: "padding:8px 0" }));
+}
+
+function dedupGroup(g, i) {
+  const skipped = S.dedup.skip.has(i);
+  const applyChk = h("input", { type: "checkbox", checked: !skipped, title: "Tag this group" });
+  applyChk.addEventListener("change", () => {
+    if (applyChk.checked) S.dedup.skip.delete(i);
+    else S.dedup.skip.add(i);
+    renderTab();
+  });
+  const box = h("div", { class: `dgroup${skipped ? " skipped" : ""}` },
+    h("div", { class: "dhead" }, applyChk, h("b", null, `Group ${i + 1}`),
+      g.reasons.map((r) => pill(r, "acc")),
+      h("span", { class: "grow" }), h("span", { class: "hint" }, plural(g.ids.length, "record"))));
+  for (const id of g.ids) {
+    const r = S.byId.get(id);
+    const keep = S.dedup.keep.get(i) === id;
+    const radio = h("input", { type: "radio", name: `keep-${i}`, checked: keep });
+    radio.addEventListener("change", () => { S.dedup.keep.set(i, id); renderTab(); });
+    box.append(h("div", { class: `dmember${keep ? "" : " drop"}` },
+      h("label", { class: "keep-toggle" }, radio, keep ? pill("Keep", "inc") : pill("Duplicate", "exc")),
+      h("div", null,
+        h("div", { class: "d-title" }, r.title || "(untitled)", r.year ? ` (${r.year})` : ""),
+        h("div", { class: "d-meta" }, [
+          r.creators, r.venue, `sources: ${Core.effectiveSources(r).join(", ")}`,
+          r.doi ? `DOI ${r.doi}` : "no DOI", r.files ? "has file" : "no file", `added ${String(r.dateAdded).slice(0, 10)}`,
+        ].filter(Boolean).join(" · "))),
+      iconBtn("zotero", "Show in Zotero", () => showInZotero(id), { sm: true })));
+  }
+  return box;
+}
+
+// ====================================================================== screening
+
+const STAGES = {
+  ta: {
+    field: "ta", reasonField: "ta-reason", reasonsKey: "taReasons", name: "Title/abstract",
+    inStage: (r) => Core.inTAStage(r, S.config),
+    buttons: ["include", "maybe", "exclude"],
+  },
+  ft: {
+    field: "ft", reasonField: "ft-reason", reasonsKey: "ftReasons", name: "Full-text",
+    inStage: (r) => Core.inFTStage(r, S.config),
+    buttons: ["include", "maybe", "exclude", "not-retrieved"],
+  },
+};
+
+const DEC = {
+  include: { label: "Include", key: "I", icon: "check", past: "Included" },
+  maybe: { label: "Maybe", key: "M", icon: "question", past: "Maybe" },
+  exclude: { label: "Exclude", key: "E", icon: "x", past: "Excluded" },
+  "not-retrieved": { label: "Not retrieved", key: "N", icon: "minus", past: "Not retrieved" },
+};
+
+const REMOVED_LABEL = { dup: "duplicate", auto: "automation tool", removed: "other reason" };
+
+function decisionOf(stage, r) {
+  return r.decision[STAGES[stage].field] || "undecided";
+}
+
+function termSource(t) {
+  // escape regex metacharacters; a trailing * becomes a word-character wildcard
+  return t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\\\*$/, "[\\p{L}\\p{N}]*");
+}
+
+function termRegex(t) {
+  return new RegExp(`(?<![\\p{L}\\p{N}])(?:${termSource(t)})`, "iu");
+}
+
+function stageList(stage) {
+  const st = STAGES[stage];
+  const v = S.view[stage];
+  let recs = v.filter === "removed"
+    ? S.records.filter((r) => Core.classify(r, S.config).origin === "main" && Core.removedAs(r.decision))
+    : S.records.filter(st.inStage);
+  if (v.filter !== "all" && v.filter !== "removed") recs = recs.filter((r) => decisionOf(stage, r) === v.filter);
+  if (v.reason) recs = recs.filter((r) => r.decision[st.reasonsKey].includes(v.reason));
+  if (v.source) recs = recs.filter((r) => Core.effectiveSources(r).includes(v.source));
+  if (v.keyword) {
+    let re = null;
+    try { re = termRegex(v.keyword); } catch (e) { re = null; }
+    if (re) recs = recs.filter((r) => re.test(r.title) || re.test(r.abstract));
+  }
+  if (v.query) {
+    const q = v.query.toLowerCase();
+    recs = recs.filter((r) => `${r.title} ${r.creators} ${r.venue} ${r.doi} ${r.year || ""} ${r.abstract}`.toLowerCase().includes(q));
+  }
+  const byTitle = (a, b) => a.title.localeCompare(b.title) || a.id - b.id;
+  const sorters = {
+    title: byTitle,
+    "year-desc": (a, b) => (b.year || 0) - (a.year || 0) || byTitle(a, b),
+    "year-asc": (a, b) => (a.year || 9999) - (b.year || 9999) || byTitle(a, b),
+    added: (a, b) => String(b.dateAdded).localeCompare(String(a.dateAdded)) || byTitle(a, b),
+  };
+  recs.sort(sorters[v.sort] || byTitle);
+  return recs.map((r) => r.id);
+}
+
+/** Filters changed: rebuild the list order and everything that depends on it. */
+function refilter(stage) {
+  const v = S.view[stage];
+  v.order = stageList(stage);
+  v.limit = 500;
+  if (!v.order.includes(v.current)) {
+    v.current = v.order[0] ?? null;
+    v.picker = null;
+  }
+  renderSidebar(stage);
+  renderList(stage);
+  renderDetail(stage);
+}
+
+/** A decision changed: repaint counts, rows and detail, keeping the list order. */
+function refreshScreen(stage) {
+  renderSidebar(stage);
+  updateRows(stage);
+  renderListMeta(stage);
+  renderDetail(stage);
+}
+
+function renderLocked(main, stage) {
+  const probs = Core.protocolProblems(S.config);
+  main.append(h("div", { class: "locked-view" },
+    h("div", { class: "lock-badge" }, icon("lock")),
+    h("h2", null, `${STAGES[stage].name} screening is locked`),
+    h("p", null, "Register the review protocol first: at least one research question, one inclusion criterion and one exclusion criterion. Every screening decision cites those criteria."),
+    h("p", { class: "hint" }, probs.length ? `Still missing: ${probs.join(" ")}` : "The protocol is complete. It only needs to be registered."),
+    h("div", { class: "row" }, btn("Open protocol", () => switchTab("protocol"), "primary", { icon: "book" }))));
+}
+
+function renderScreen(main, stage) {
+  if (!Core.isRegistered(S.config)) {
+    renderLocked(main, stage);
+    return;
+  }
+  const v = S.view[stage];
+  if (!v.order.length) v.order = stageList(stage);
+  if (v.current == null || !S.byId.has(v.current) || !v.order.includes(v.current)) v.current = v.order[0] ?? null;
+
+  const search = h("input", { type: "search", placeholder: "Search titles, authors, abstracts", value: v.query, id: `search-${stage}` });
+  let timer;
+  search.addEventListener("input", () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => { v.query = search.value.trim(); refilter(stage); }, 200);
+  });
+  const sort = dropdown({
+    value: v.sort, cls: "sm", align: "end",
+    options: [
+      { value: "title", label: "Title A–Z" },
+      { value: "year-desc", label: "Newest first" },
+      { value: "year-asc", label: "Oldest first" },
+      { value: "added", label: "Recently added" },
+    ],
+    onChange: (val) => { v.sort = val; refilter(stage); },
+  });
+  main.append(h("div", { class: "screen" },
+    h("aside", { class: "side", id: `side-${stage}` }),
+    h("div", { class: "listcol" },
+      h("div", { class: "list-tools" },
+        h("div", { class: "row", style: "flex-wrap:nowrap" }, h("div", { class: "search-box" }, icon("search"), search), sort),
+        h("div", { class: "list-meta", id: `meta-${stage}` })),
+      h("div", { class: "list", id: `list-${stage}` })),
+    h("div", { class: "detail", id: `detail-${stage}` })));
+  renderSidebar(stage);
+  renderList(stage);
+  renderDetail(stage);
+}
+
+function renderSidebar(stage) {
+  const side = $(`side-${stage}`);
+  if (!side) return;
+  const keepScroll = side.scrollTop;
+  clear(side);
+  const st = STAGES[stage];
+  const v = S.view[stage];
+  const c = S.config;
+  const recs = S.records.filter(st.inStage);
+  const n = { include: 0, exclude: 0, maybe: 0, "not-retrieved": 0, undecided: 0 };
+  for (const r of recs) n[decisionOf(stage, r)]++;
+  const total = recs.length;
+  const decided = n.include + n.exclude + n["not-retrieved"];
+  const pct = total ? Math.round((100 * decided) / total) : 0;
+
+  side.append(h("div", { class: "side-block" },
+    h("div", { class: "side-title" }, `${st.name} progress`),
+    h("div", { class: "prog-big" }, String(decided), h("small", null, ` / ${total}`)),
+    h("div", { class: "prog-sub" }, `${pct}% decided · ${n.maybe} maybe`),
+    h("div", { class: "stackbar" }, ["include", "maybe", "exclude", "not-retrieved"].map((k) => (n[k]
+      ? h("span", { class: k, style: `width:${(100 * n[k]) / total}%`, title: `${DEC[k].past}: ${n[k]}` }) : null)))));
+
+  const facet = (val, label, cnt, dotCls) => h("button", {
+    type: "button", class: `facet${v.filter === val ? " active" : ""}`,
+    onclick: () => { v.filter = val; refilter(stage); },
+  }, h("span", { class: `dot ${dotCls}` }), h("span", { class: "facet-label" }, label), h("span", { class: "facet-n" }, String(cnt)));
+  const facets = [
+    facet("all", "All", total, "all"),
+    facet("undecided", "Undecided", n.undecided, "undecided"),
+    facet("include", "Included", n.include, "include"),
+    facet("maybe", "Maybe", n.maybe, "maybe"),
+    facet("exclude", "Excluded", n.exclude, "exclude"),
+  ];
+  if (stage === "ft") facets.push(facet("not-retrieved", "Not retrieved", n["not-retrieved"], "not-retrieved"));
+  if (stage === "ta") {
+    const removed = S.records.filter((r) => Core.classify(r, c).origin === "main" && Core.removedAs(r.decision)).length;
+    facets.push(facet("removed", "Removed before screening", removed, "removed"));
+  }
+  side.append(h("div", { class: "side-block" }, h("div", { class: "side-title" }, "Decision"), facets));
+
+  const useCount = (id) => recs.filter((r) => r.decision[st.reasonsKey].includes(id)).length;
+  const rfacet = (x, kind) => h("button", {
+    type: "button", class: `facet${v.reason === x.id ? " active" : ""}`, title: `${x.id}: ${x.text}`,
+    onclick: () => { v.reason = v.reason === x.id ? null : x.id; refilter(stage); },
+  }, h("span", { class: `code ${kind}` }, x.id), h("span", { class: "facet-label" }, x.text), h("span", { class: "facet-n" }, String(useCount(x.id))));
+  side.append(h("div", { class: "side-block" },
+    h("div", { class: "side-title" }, "Reasons"),
+    h("div", { class: "side-sub" }, "Inclusion criteria"), c.protocol.include.map((x) => rfacet(x, "include")),
+    h("div", { class: "side-sub" }, "Exclusion criteria"), c.protocol.exclude.map((x) => rfacet(x, "exclude"))));
+
+  const srcCounts = new Map();
+  for (const r of recs) for (const s of Core.effectiveSources(r)) srcCounts.set(s, (srcCounts.get(s) || 0) + 1);
+  if (srcCounts.size > 1) {
+    side.append(h("div", { class: "side-block" }, h("div", { class: "side-title" }, "Sources"),
+      [...srcCounts.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([s, cnt]) => h("button", {
+        type: "button", class: `facet${v.source === s ? " active" : ""}`,
+        onclick: () => { v.source = v.source === s ? null : s; refilter(stage); },
+      }, icon("database"), h("span", { class: "facet-label" }, s), h("span", { class: "facet-n" }, String(cnt))))));
+  }
+
+  if (stage === "ft") {
+    const missing = recs.filter((r) => !r.files && r.decision.ft !== "not-retrieved");
+    side.append(h("div", { class: "side-block" }, h("div", { class: "side-title" }, "Full texts"),
+      h("div", { class: "prog-sub" }, `${recs.length - missing.length} with a file · ${missing.length} without`),
+      h("div", { style: "padding:0 6px" }, btn("Find available PDFs", async () => {
+        setStatus(`Looking for full texts for ${missing.length} records… (see Zotero’s progress window)`);
+        const items = await Zotero.Items.getAsync(missing.map((r) => r.id));
+        await Zotero.Attachments.addAvailableFiles(items);
+        for (const r of missing) A.refreshRecord(r, S.config);
+        const got = missing.filter((r) => r.files).length;
+        toast(`${got} of ${missing.length} now have a file.`);
+        refreshScreen(stage);
+      }, "sm", { icon: "search", disabled: !missing.length || !S.editable, busy: true }))));
+  }
+
+  side.append(keywordBlock(stage));
+
+  side.append(h("div", { class: "side-block" },
+    h("div", { class: "side-title" }, "Research questions", h("span", { class: "grow" }), iconBtn("book", "Open the protocol", () => switchTab("protocol"), { sm: true })),
+    h("ul", { class: "rq-list" }, c.protocol.rqs.map((x) => h("li", null, h("b", null, x.id), h("span", null, x.text))))));
+
+  side.append(h("div", { class: "side-block" }, h("div", { class: "side-title" }, "Options"),
+    h("div", { style: "padding:0 6px" }, toggle({ checked: v.autoAdvance, label: "Next record after a decision", onChange: (val) => { v.autoAdvance = val; } }))));
+  side.scrollTop = keepScroll;
+}
+
+function keywordBlock(stage) {
+  const v = S.view[stage];
+  const hl = S.config.highlight;
+  const chips = (kind) => h("div", { class: "kw-chips" }, hl[kind].map((t) => {
+    const x = h("span", { class: "kw-x", title: "Remove keyword" }, icon("x"));
+    x.addEventListener("click", (e) => {
+      e.stopPropagation();
+      hl[kind] = hl[kind].filter((y) => y !== t);
+      if (v.keyword === t) v.keyword = null;
+      scheduleSave();
+      refilter(stage);
+    });
+    return h("span", {
+      class: `kw ${kind}${v.keyword === t ? " active" : ""}`, title: "Show only records containing this keyword",
+      onclick: () => { v.keyword = v.keyword === t ? null : t; refilter(stage); },
+    }, t, S.editable ? x : null);
+  }));
+  const adder = (kind) => {
+    const inp = h("input", { type: "text", class: `kw-add ${kind}`, placeholder: kind === "include" ? "+ add inclusion keyword" : "+ add exclusion keyword", disabled: !S.editable });
+    inp.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter") return;
+      const t = inp.value.trim();
+      if (t && !hl[kind].includes(t)) {
+        hl[kind].push(t);
+        scheduleSave();
+        refilter(stage);
+        const again = document.querySelector(`#side-${stage} input.kw-add.${kind}`);
+        if (again) again.focus();
+      }
+    });
+    return inp;
+  };
+  return h("div", { class: "side-block" },
+    h("div", { class: "side-title" }, "Keywords"),
+    h("div", { class: "side-sub" }, "Highlight green"), chips("include"), adder("include"),
+    h("div", { class: "side-sub" }, "Highlight red"), chips("exclude"), adder("exclude"),
+    h("div", { class: "hint", style: "padding:4px 6px 0" }, "Click a keyword to filter. A trailing * matches any ending: robot*."));
+}
+
+function renderListMeta(stage) {
+  const el = $(`meta-${stage}`);
+  if (!el) return;
+  clear(el);
+  const v = S.view[stage];
+  const chip = (label, onClear) => h("span", { class: "fchip" }, h("span", null, label),
+    h("button", { type: "button", title: "Clear filter", onclick: onClear }, icon("x")));
+  append(el,
+    h("span", null, plural(v.order.length, "record")),
+    v.reason ? chip(`Reason ${v.reason}`, () => { v.reason = null; refilter(stage); }) : null,
+    v.keyword ? chip(`Keyword “${v.keyword}”`, () => { v.keyword = null; refilter(stage); }) : null,
+    v.source ? chip(v.source, () => { v.source = null; refilter(stage); }) : null);
+}
+
+function firstAuthor(r) {
+  const a = String(r.creators || "").split("; ").filter(Boolean);
+  return a.length ? `${a[0]}${a.length > 1 ? " et al." : ""}` : "";
+}
+
+function recRow(stage, r) {
+  const st = STAGES[stage];
+  const v = S.view[stage];
+  const d = r.decision;
+  const dec = d[st.field] || null;
+  const rm = Core.removedAs(d);
+  const reasons = d[st.reasonsKey];
+  const problem = rm ? null : Core.reasonProblem(S.config, dec, reasons);
+  return h("div", { class: `rec${r.id === v.current ? " current" : ""}`, dataset: { id: String(r.id) }, onclick: () => select(stage, r.id) },
+    h("span", { class: `stripe ${rm ? "" : dec || ""}` }),
+    h("div", { class: "rec-body" },
+      h("div", { class: "rec-title" }, r.title || "(untitled)"),
+      h("div", { class: "rec-meta" }, [firstAuthor(r), r.year, r.venue].filter(Boolean).join(" · "))),
+    h("div", { class: "rec-side" },
+      rm ? h("span", { class: "tag-dec removed" }, REMOVED_LABEL[rm])
+        : dec ? h("span", { class: `tag-dec ${dec}${problem ? " problem" : ""}`, title: problem ? problemText(problem) : null }, DEC[dec].past) : null,
+      reasons.length && !rm ? h("span", { class: "codes", title: reasons.map((id) => Core.reasonLabel(S.config, id)).join("\n") }, reasons.join(" ")) : null));
+}
+
+function renderList(stage) {
+  const v = S.view[stage];
+  const list = $(`list-${stage}`);
+  if (!list) return;
+  clear(list);
+  renderListMeta(stage);
+  if (!v.order.length) {
+    const done = v.filter === "undecided" && !v.query && !v.reason && !v.keyword && !v.source;
+    list.append(h("div", { class: "empty" }, icon(done ? "check" : "search"),
+      h("b", null, done ? "Nothing left to decide here" : "No records match"),
+      h("div", null, done ? "Pick another decision filter on the left to review what you decided." : "Clear a filter or change the search.")));
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  for (const id of v.order.slice(0, v.limit)) {
+    const r = S.byId.get(id);
+    if (r) frag.append(recRow(stage, r));
+  }
+  list.append(frag);
+  if (v.order.length > v.limit) {
+    list.append(h("div", { class: "more" }, btn(`Show more (${v.order.length - v.limit} hidden)`, () => { v.limit += 1000; renderList(stage); }, "sm")));
+  }
+  const cur = list.querySelector(".rec.current");
+  if (cur) cur.scrollIntoView({ block: "nearest" });
+}
+
+function updateRows(stage) {
+  const list = $(`list-${stage}`);
+  if (!list) return;
+  for (const row of list.querySelectorAll(".rec")) {
+    const r = S.byId.get(Number(row.dataset.id));
+    if (r) row.replaceWith(recRow(stage, r));
+  }
+}
+
+function select(stage, id) {
+  const v = S.view[stage];
+  if (v.current !== id) v.picker = null;
+  v.current = id;
+  const list = $(`list-${stage}`);
+  if (list) {
+    for (const row of list.querySelectorAll(".rec.current")) row.classList.remove("current");
+    const row = list.querySelector(`.rec[data-id="${id}"]`);
+    if (row) {
+      row.classList.add("current");
+      row.scrollIntoView({ block: "nearest" });
+    }
+  }
+  renderDetail(stage);
+  const pane = $(`detail-${stage}`);
+  if (pane) pane.scrollTop = 0;
+}
+
+function move(stage, delta) {
+  const v = S.view[stage];
+  if (!v.order.length) return;
+  let i = v.order.indexOf(v.current);
+  i = i < 0 ? 0 : Math.min(v.order.length - 1, Math.max(0, i + delta));
+  if (i >= v.limit) {
+    v.limit = i + 200;
+    renderList(stage);
+  }
+  select(stage, v.order[i]);
+}
+
+function highlighted(text) {
+  const el = h("span");
+  const terms = [];
+  for (const t of S.config.highlight.include) terms.push([termSource(t), "hi-inc"]);
+  for (const t of S.config.highlight.exclude) terms.push([termSource(t), "hi-exc"]);
+  if (!terms.length || !text) {
+    el.textContent = text || "";
+    return el;
+  }
+  let re;
+  try {
+    re = new RegExp(`(?<![\\p{L}\\p{N}])(${terms.map((t) => t[0]).join("|")})`, "giu");
+  } catch (e) {
+    el.textContent = text;
+    return el;
+  }
+  const classOf = (match) => {
+    for (const [src, cls] of terms) {
+      if (new RegExp(`^(?:${src})$`, "iu").test(match)) return cls;
+    }
+    return "hi-inc";
+  };
+  let last = 0;
+  let m;
+  while ((m = re.exec(text))) {
+    if (!m[0]) { re.lastIndex++; continue; }
+    if (m.index > last) el.append(text.slice(last, m.index));
+    el.append(h("mark", { class: classOf(m[0]) }, m[0]));
+    last = m.index + m[0].length;
+  }
+  if (last < text.length) el.append(text.slice(last));
+  return el;
+}
+
+function problemText(p) {
+  return {
+    missing: "No reason recorded. Every include and exclude must cite a criterion.",
+    unknown: "Cites a reason that is not in the protocol (free text, or a removed criterion).",
+    "wrong-kind": "Cites the wrong kind of criterion (an exclusion criterion on an include, or the reverse).",
+  }[p] || "";
+}
+
+function verdictBox(stage, r) {
+  const st = STAGES[stage];
+  const d = r.decision;
+  const rm = Core.removedAs(d);
+  if (rm) {
+    return h("div", { class: "verdict removed" }, icon("layers"), h("div", { class: "v-body" },
+      h("div", { class: "v-title" }, `Removed before screening: ${REMOVED_LABEL[rm]}`),
+      h("div", { class: "hint" }, "Its screening decision is ignored. Undo it from the ⋯ menu.")));
+  }
+  const cur = d[st.field];
+  if (!cur) return null;
+  const reasons = d[st.reasonsKey];
+  const problem = Core.reasonProblem(S.config, cur, reasons);
+  const canEdit = (cur === "include" || cur === "exclude") && S.editable;
+  return h("div", { class: `verdict ${cur}` }, icon(DEC[cur].icon),
+    h("div", { class: "v-body" },
+      h("div", { class: "v-title" }, `${DEC[cur].past} at ${stage === "ta" ? "title/abstract" : "full text"}`),
+      reasons.length ? h("ul", null, reasons.map((id, i) => {
+        const cr = Core.criterion(S.config, id);
+        return h("li", null, h("b", null, cr ? cr.id : "?"), h("span", null, cr ? cr.text : id),
+          i === 0 && reasons.length > 1 && cur === "exclude" ? h("span", { class: "hint" }, " · primary") : null);
+      })) : null,
+      problem ? h("div", { class: "v-problem" }, problemText(problem)) : null),
+    canEdit ? btn(reasons.length ? "Change reasons" : "Add reason", () => openPicker(stage, cur), "sm", { icon: "edit" }) : null);
+}
+
+function renderPicker(stage) {
+  const pk = S.view[stage].picker;
+  const isInc = pk.decision === "include";
+  const list = S.config.protocol[isInc ? "include" : "exclude"];
+  const opts = list.map((x, i) => {
+    const at = pk.sel.indexOf(x.id);
+    return h("button", { type: "button", class: `opt${at >= 0 ? " on" : ""}`, onclick: () => togglePick(stage, x.id) },
+      h("span", { class: "box" }, at >= 0 ? icon("check") : null),
+      h("span", { class: "opt-id" }, x.id),
+      h("span", { class: "opt-text" }, x.text),
+      at === 0 && pk.sel.length > 1 && !isInc ? h("span", { class: "primary-tag" }, "primary") : null,
+      i < 9 ? h("kbd", null, String(i + 1)) : null);
+  });
+  const n = pk.sel.length;
+  const confirm = h("button", { type: "button", class: "btn primary", disabled: !n, onclick: () => commitPick(stage) },
+    icon(DEC[pk.decision].icon), n ? `${DEC[pk.decision].label} · ${pk.sel.join(", ")}` : DEC[pk.decision].label, h("kbd", null, "↵"));
+  return h("div", { class: `picker ${pk.decision}` },
+    h("div", { class: "picker-head" },
+      h("b", null, isInc ? "Why include? Tick every inclusion criterion this record meets." : "Why exclude? Tick the exclusion criteria that apply."),
+      h("span", { class: "hint" }, "1–9 toggle · Enter confirm · Esc cancel")),
+    h("div", { class: "picker-opts" }, opts.length ? opts : h("div", { class: "hint" }, "The protocol has no criteria of this kind. Amend the protocol to add one.")),
+    h("div", { class: "picker-foot" },
+      h("span", { class: "hint" }, !n ? "Pick at least one criterion." : n > 1 && !isInc ? "The first one ticked is the primary reason counted in the PRISMA diagram." : ""),
+      h("button", { type: "button", class: "btn", onclick: () => cancelPick(stage) }, "Cancel"),
+      confirm));
+}
+
+function moreItems(stage, r) {
+  const d = r.decision;
+  const items = [
+    { label: "Show in Zotero", icon: "zotero", onClick: () => showInZotero(r.id) },
+    r.doi ? { label: "Open DOI", sub: r.doi, icon: "external", onClick: () => Zotero.launchURL(`https://doi.org/${r.doi}`) } : null,
+    r.url ? { label: "Open URL", sub: truncate(r.url, 60), icon: "external", onClick: () => Zotero.launchURL(r.url) } : null,
+  ];
+  if (stage === "ft") {
+    items.push("-",
+      { label: "Open file", icon: "file", kbd: "O", disabled: !r.files, onClick: () => openFile(r.id) },
+      { label: "Find full text", icon: "search", disabled: !S.editable, onClick: () => findFullText(stage, r) });
+  } else {
+    const flag = (key, label) => ({
+      label, checked: !!d[key], disabled: !S.editable,
+      onClick: async () => { if (await decide([r.id], { [key]: !d[key] })) refreshScreen(stage); },
+    });
+    items.push("-", { head: "Removed before screening" },
+      flag("dup", "Duplicate"), flag("auto", "Ineligible by automation tool"), flag("removed", "Removed for another reason"));
+  }
+  return items;
+}
+
+async function findFullText(stage, r) {
+  setStatus("Looking for an open-access full text…");
+  try {
+    const att = await Zotero.Attachments.addAvailableFile(Zotero.Items.get(r.id));
+    A.refreshRecord(r, S.config);
+    if (att) toast("Full text attached.");
+    else toast("No open-access full text found. Attach it in Zotero, or mark the report “Not retrieved” (N).", { kind: "maybe", ms: 7000 });
+  } catch (e) {
+    fail(e);
+  }
+  refreshScreen(stage);
+}
+
+function fullTextBlock(stage, r) {
+  const fc = r.files
+    ? h("div", { class: "filecard" }, icon("file"),
+      h("div", { class: "fc-body" }, h("b", null, r.pdf > 1 ? `${r.pdf} PDFs attached` : r.pdf ? "PDF attached" : "File attached"), h("span", { class: "hint" }, "Opens in its own reader window.")),
+      btn("Open", () => openFile(r.id), "primary", { icon: "eye", kbd: "O" }))
+    : h("div", { class: "filecard none" }, icon("file"),
+      h("div", { class: "fc-body" }, h("b", null, "No full text attached"), h("span", { class: "hint" }, "Find an open-access copy, attach one in Zotero, or mark the report “Not retrieved” (N).")),
+      btn("Find full text", () => findFullText(stage, r), null, { icon: "search", disabled: !S.editable, busy: true }));
+  const study = h("input", { type: "text", value: r.decision.study || "", placeholder: "e.g. Smith2020", disabled: !S.editable });
+  study.addEventListener("change", async () => {
+    if (await decide([r.id], { study: study.value.trim() || null })) {
+      renderSidebar(stage);
+      toast(study.value.trim() ? `Study ID set to ${study.value.trim()}.` : "Study ID cleared.");
+    }
+  });
+  return [fc, h("div", { class: "studybox" }, h("span", { class: "label" }, "Study ID"), study,
+    h("span", { class: "hint" }, "Same ID on several reports = one study in the PRISMA count."))];
+}
+
+function renderDetail(stage) {
+  const st = STAGES[stage];
+  const v = S.view[stage];
+  const pane = $(`detail-${stage}`);
+  if (!pane) return;
+  clear(pane);
+  const r = v.current != null ? S.byId.get(v.current) : null;
+  if (!r) {
+    pane.append(h("div", { class: "empty" }, icon("file"), h("b", null, "No record selected"), h("div", null, "Pick one from the list.")));
+    return;
+  }
+  const d = r.decision;
+  const cur = d[st.field] || null;
+  const rm = Core.removedAs(d);
+  const ro = !S.editable || !!rm;
+  const pk = v.picker;
+
+  const decBtns = st.buttons.map((val) => {
+    const D = DEC[val];
+    return h("button", {
+      type: "button", class: `dec ${val}${cur === val ? " on" : ""}${pk && pk.decision === val ? " pending" : ""}`,
+      disabled: ro, title: val === "include" || val === "exclude" ? `${D.label}: pick the criteria (${D.key})` : `${D.label} (${D.key})`,
+      onclick: () => act(stage, val),
+    }, icon(D.icon), D.label, h("kbd", null, D.key));
+  });
+  const idx = v.order.indexOf(r.id);
+  const bar = h("div", { class: "dbar" },
+    h("div", { class: "dbtns" }, decBtns),
+    iconBtn("undo", "Back to undecided (U)", () => act(stage, null), { disabled: ro || !cur }),
+    h("div", { class: "dnav" },
+      iconBtn("left", "Previous (K)", () => move(stage, -1), { disabled: idx <= 0 }),
+      h("span", { class: "pos" }, idx >= 0 ? `${idx + 1} / ${v.order.length}` : "—"),
+      iconBtn("right", "Next (J)", () => move(stage, +1), { disabled: idx < 0 || idx >= v.order.length - 1 }),
+      menuButton(iconBtn("more", "More actions"), () => moreItems(stage, r))));
+
+  const content = h("div", { class: "dcontent" });
+  append(content,
+    pk ? renderPicker(stage) : verdictBox(stage, r),
+    d.conflicts.length ? callout("warn", "warn", "Conflicting tags", `Two values for: ${d.conflicts.join(", ")}. Deciding again fixes it.`) : null,
+    h("h2", { class: "art-title" }, highlighted(r.title || "(untitled)")),
+    r.creators ? h("div", { class: "art-authors" }, r.creators) : null,
+    h("div", { class: "art-meta" }, [r.venue, r.year, r.itemType].filter(Boolean).join(" · ")),
+    h("div", { class: "chips" },
+      Core.effectiveSources(r).map((s) => h("span", { class: "chip", title: "Source" }, icon("database"), s)),
+      r.doi ? h("button", { type: "button", class: "chip", title: "Open DOI", onclick: () => Zotero.launchURL(`https://doi.org/${r.doi}`) }, icon("external"), `DOI ${r.doi}`) : null,
+      r.pmid ? h("span", { class: "chip" }, `PMID ${r.pmid}`) : null,
+      h("button", { type: "button", class: "chip", onclick: () => showInZotero(r.id) }, icon("zotero"), "Show in Zotero")),
+    stage === "ft" ? fullTextBlock(stage, r) : null,
+    h("div", { class: "section-label" }, "Abstract"),
+    r.abstract ? h("div", { class: "abstract" }, highlighted(r.abstract)) : h("p", { class: "faint" }, "No abstract in Zotero."));
+  pane.append(bar, content);
+}
+
+/** A decision button or key. Include/exclude open the criteria picker; the rest commit at once. */
+async function act(stage, value) {
+  const v = S.view[stage];
+  const r = S.byId.get(v.current);
+  if (!r || Core.removedAs(r.decision) || !S.editable) return;
+  if (value === "include" || value === "exclude") {
+    openPicker(stage, value);
+    return;
+  }
+  v.picker = null;
+  await commit(stage, r, value, []);
+}
+
+function openPicker(stage, decision) {
+  const st = STAGES[stage];
+  const v = S.view[stage];
+  const r = S.byId.get(v.current);
+  if (!r) return;
+  const kind = Core.reasonKind(decision);
+  const sel = r.decision[st.field] === decision
+    ? r.decision[st.reasonsKey].filter((id) => { const c = Core.criterion(S.config, id); return c && c.kind === kind; })
+    : [];
+  v.picker = { decision, sel };
+  renderDetail(stage);
+  const pane = $(`detail-${stage}`);
+  if (pane) pane.scrollTop = 0;
+}
+
+function togglePick(stage, id) {
+  const pk = S.view[stage].picker;
+  if (!pk) return;
+  const i = pk.sel.indexOf(id);
+  if (i >= 0) pk.sel.splice(i, 1);
+  else pk.sel.push(id);
+  renderDetail(stage);
+}
+
+function cancelPick(stage) {
+  S.view[stage].picker = null;
+  renderDetail(stage);
+}
+
+async function commitPick(stage) {
+  const v = S.view[stage];
+  const pk = v.picker;
+  if (!pk) return;
+  if (!pk.sel.length) {
+    toast("Pick at least one criterion (keys 1–9).", { kind: "err" });
+    return;
+  }
+  const r = S.byId.get(v.current);
+  if (r) await commit(stage, r, pk.decision, pk.sel.slice());
+}
+
+async function commit(stage, r, value, reasons) {
+  const st = STAGES[stage];
+  const v = S.view[stage];
+  const d = r.decision;
+  const prev = { [st.field]: d[st.field] || null, [st.reasonField]: Core.reasonValue(d[st.reasonsKey]) };
+  const fields = { [st.field]: value, [st.reasonField]: Core.reasonValue(reasons) };
+  if (!(await decide([r.id], fields))) return;
+  v.picker = null;
+  S.undo = { stage, id: r.id, fields: prev };
+  const label = value ? `${DEC[value].past}${reasons.length ? ` · ${reasons.join(", ")}` : ""}` : "Decision cleared";
+  toast(`${label} — ${truncate(r.title, 60)}`, { kind: value || undefined, action: { label: "Undo", icon: "undo", onClick: () => undo() } });
+  setStatus(`${truncate(r.title, 70)} → ${label}`);
+  refreshScreen(stage);
+  if (value && v.autoAdvance) move(stage, +1);
+}
+
+async function undo() {
+  const u = S.undo;
+  if (!u) return;
+  S.undo = null;
+  if (!(await decide([u.id], u.fields))) return;
+  toast("Decision undone.");
+  if (S.tab === u.stage && Core.isRegistered(S.config)) {
+    refreshScreen(u.stage);
+    if (S.view[u.stage].order.includes(u.id)) select(u.stage, u.id);
+  }
+}
+
+async function openFile(itemID) {
+  try {
+    const att = await A.bestAttachment(itemID);
+    if (!att) {
+      toast("No file attached.", { kind: "maybe" });
+      return;
+    }
+    if (att.attachmentReaderType) await Zotero.Reader.open(att.id, null, { openInWindow: true });
+    else await Zotero.getActiveZoteroPane().viewAttachment([att.id]);
+  } catch (e) {
+    fail(e);
+  }
+}
+
+async function showInZotero(itemID) {
+  try {
+    const win = Zotero.getMainWindow();
+    if (!win) return;
+    win.focus();
+    await win.ZoteroPane.selectItem(itemID);
+  } catch (e) {
+    fail(e);
+  }
+}
+
+// ====================================================================== report
+
+function currentSVG() {
+  return PrismaDiagram.render(S.flow, { title: S.diagramTitle ? S.config.name : null });
+}
+
+function fileBase() {
+  return `prisma-${S.config.code}-${new Date().toISOString().slice(0, 10)}`;
+}
+
+async function saveFile(defaultName, filterTitle, mask, data) {
+  const { FilePicker } = ChromeUtils.importESModule("chrome://zotero/content/modules/filePicker.mjs");
+  const fp = new FilePicker();
+  fp.init(window, "Save", fp.modeSave);
+  fp.appendFilter(filterTitle, mask);
+  fp.defaultString = defaultName;
+  const rv = await fp.show();
+  if (rv !== fp.returnOK && rv !== fp.returnReplace) return null;
+  const path = fp.file;
+  if (typeof data === "string") await Zotero.File.putContentsAsync(path, data);
+  else await IOUtils.write(path, data);
+  toast(`Saved ${path}`);
+  setStatus(`Saved ${path}`);
+  return path;
+}
+
+async function svgToPNG(svg, scale) {
+  const img = new Image();
+  await new Promise((resolve, reject) => {
+    img.onload = resolve;
+    img.onerror = () => reject(new Error("Could not rasterise the diagram"));
+    img.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+  });
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.ceil(img.naturalWidth * scale);
+  canvas.height = Math.ceil(img.naturalHeight * scale);
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.scale(scale, scale);
+  ctx.drawImage(img, 0, 0);
+  const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+  return new Uint8Array(await blob.arrayBuffer());
+}
+
+const exportSVG = () => saveFile(`${fileBase()}.svg`, "SVG image", "*.svg", currentSVG());
+const exportPNG = async () => saveFile(`${fileBase()}.png`, "PNG image", "*.png", await svgToPNG(currentSVG(), 2));
+const exportProtocol = () => saveFile(`${fileBase()}-protocol.md`, "Markdown", "*.md", Core.protocolMarkdown(S.config));
+
+function exportRow(iconName, title, desc, fn) {
+  const b = h("button", { type: "button", class: "export" }, icon(iconName), h("span", { class: "ex-body" }, h("b", null, title), h("span", null, desc)));
+  b.addEventListener("click", async () => {
+    b.disabled = true;
+    try { await fn(); } catch (e) { fail(e); }
+    b.disabled = false;
+  });
+  return b;
+}
+
+function renderReport(main) {
+  const flow = S.flow;
+  const c = S.config;
+  const page = h("div", { class: "page", style: "max-width:1500px" });
+  page.append(h("div", { class: "page-head" },
+    h("div", null,
+      h("h2", null, "PRISMA 2020 report"),
+      h("p", { class: "lead" }, "The flow diagram follows your decisions live. Export it with the decision log and the protocol for the methods section and the supplementary material.")),
+    flow.complete ? pill("Complete", "inc", "check") : pill(plural(flow.warnings.length, "open item"), "maybe", "warn")));
+
+  const wrap = h("div", { class: "diagram-wrap" });
+  const svgDoc = new DOMParser().parseFromString(currentSVG(), "image/svg+xml");
+  wrap.append(document.importNode(svgDoc.documentElement, true));
+  const diagram = h("section", { class: "card" },
+    h("div", { class: "card-head" }, icon("flow"), h("h3", null, "Flow diagram"), h("span", { class: "grow" }),
+      toggle({ checked: S.diagramTitle, label: "Show title", onChange: (val) => { S.diagramTitle = val; renderTab(); } }),
+      menuButton(h("button", { type: "button", class: "btn sm" }, icon("download"), "Export", icon("chevron", "dd-chev")), [
+        { label: "Save as SVG", sub: "Vector, for the manuscript", icon: "download", onClick: () => exportSVG().catch(fail) },
+        { label: "Save as PNG (2×)", icon: "download", onClick: () => exportPNG().catch(fail) },
+        { label: "Copy SVG", icon: "copy", onClick: () => { Zotero.Utilities.Internal.copyTextToClipboard(currentSVG()); toast("SVG copied to the clipboard."); } },
+      ])),
+    wrap);
+
+  const m = flow.main;
+  const reasonTable = (rows, empty) => (rows.length
+    ? h("table", { class: "data" }, h("tbody", null, rows.map((x) => h("tr", null, h("td", null, x.reason), h("td", { class: "num" }, String(x.n))))))
+    : h("p", { class: "muted", style: "padding:0 18px" }, empty));
+  const ftRows = m.excludedReasons.concat(flow.other.excludedReasons.map((x) => ({ reason: `${x.reason} (other methods)`, n: x.n })));
+  const left = h("div", null, diagram,
+    h("div", { class: "grid2" },
+      card("Counts", "layers", h("table", { class: "data" }, h("tbody", null, Core.flowSummaryLines(flow).map((l) => {
+        const i = l.indexOf(":");
+        return h("tr", null, h("td", null, l.slice(0, i)), h("td", { class: "num" }, l.slice(i + 1).trim()));
+      }))), { bodyStyle: "padding:6px 0" }),
+      h("div", null,
+        card("Full-text exclusions by primary reason", "x", reasonTable(ftRows, "None yet."), { bodyStyle: "padding:6px 0" }),
+        card("Title/abstract exclusions by primary reason", "x", reasonTable(m.taExcludedReasons || [], "None yet."), { bodyStyle: "padding:6px 0" }))));
+
+  const status = flow.complete
+    ? callout("ok", "check", "Pipeline complete", "Every record has a final decision with a reason. The diagram is final.")
+    : card("Before you report", "warn", h("ul", { class: "warnings" }, flow.warnings.map((w) => h("li", null, icon("warn"), h("span", null, w)))));
+  const rows = S.records.slice().sort((a, b) => a.title.localeCompare(b.title));
+  const exports = card("Exports", "download", h("div", { class: "export-list" },
+    exportRow("download", "Flow diagram (SVG)", "Vector image for the manuscript", exportSVG),
+    exportRow("download", "Flow diagram (PNG)", "2× raster image", exportPNG),
+    exportRow("note", "Decision log (CSV)", "Every record, its decisions and cited criteria", () => saveFile(`${fileBase()}-decisions.csv`, "CSV", "*.csv", Core.decisionsCSV(rows, c))),
+    exportRow("book", "Protocol (Markdown)", "Research questions, criteria, amendments", exportProtocol),
+    exportRow("layers", "Counts (JSON)", "All PRISMA numbers, machine-readable", () => saveFile(`${fileBase()}-counts.json`, "JSON", "*.json", JSON.stringify({
+      review: { name: c.name, code: c.code, scope: A.scopeLabel(S.libraryID, S.collectionKey) },
+      protocol: c.protocol,
+      generated: new Date().toISOString(),
+      flow,
+    }, null, 2))),
+    exportRow("zotero", "Write summary to review note", "Counts and protocol, stored in Zotero", async () => { await saveNow(); toast("Review note updated."); })));
+  const proto = card("Protocol", "book", [
+    h("p", null, Core.isRegistered(c) ? `Registered ${fmtDate(c.protocol.registeredAt)}` : "Not registered.",
+      c.protocol.amendments.length ? ` · ${plural(c.protocol.amendments.length, "amendment")}` : ""),
+    h("ul", { class: "rq-list", style: "padding:0" }, c.protocol.rqs.map((x) => h("li", null, h("b", null, x.id), h("span", null, x.text)))),
+  ], { right: btn("Open", () => switchTab("protocol"), "sm") });
+  page.append(h("div", { class: "report" }, left, h("div", null, status, exports, proto)));
+  main.append(page);
+}
+
+// ====================================================================== keyboard
+
+function showShortcuts() {
+  const row = (keys, what) => h("tr", null, h("td", null, keys.map((k) => h("kbd", null, k))), h("td", null, what));
+  modal({
+    title: "Keyboard shortcuts",
+    cancelLabel: null,
+    confirmLabel: "Close",
+    body: h("table", { class: "keys" }, h("tbody", null,
+      row(["I"], "Include: opens the inclusion criteria"),
+      row(["E"], "Exclude: opens the exclusion criteria (R works too)"),
+      row(["1", "…", "9"], "Tick or untick criterion n in the open picker"),
+      row(["↵"], "Confirm the picked criteria"),
+      row(["Esc"], "Cancel the picker"),
+      row(["M"], "Maybe"),
+      row(["N"], "Not retrieved (full text)"),
+      row(["U"], "Back to undecided"),
+      row(["J"], "Next record (also ↓)"),
+      row(["K"], "Previous record (also ↑)"),
+      row(["O"], "Open the PDF (full text)"),
+      row(["/"], "Search the list"),
+      row(["Ctrl", "Z"], "Undo the last decision"),
+      row(["Ctrl", "1–6"], "Go to step 1–6"),
+      row(["F5"], "Reload from Zotero"),
+      row(["?"], "This list"))),
+  });
+}
+
+function onKey(e) {
+  if (modalOpen) return;
+  if (popOpen() && popKey(e)) return;
+  if (e.key === "F5") {
+    e.preventDefault();
+    reload().catch(fail);
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && /^[1-6]$/.test(e.key) && S.config && !$("steps").hidden) {
+    e.preventDefault();
+    switchTab(STEPS[Number(e.key) - 1].id);
+    return;
+  }
+  const t = e.target;
+  const typing = t && (["input", "textarea"].includes(t.localName) || t.isContentEditable);
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "z" && !typing && S.undo) {
+    e.preventDefault();
+    undo();
+    return;
+  }
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (typing) {
+    if (e.key === "Escape") t.blur();
+    return;
+  }
+  if (e.key === "?") {
+    e.preventDefault();
+    showShortcuts();
+    return;
+  }
+  const stage = S.tab;
+  if ((stage !== "ta" && stage !== "ft") || !S.config || !Core.isRegistered(S.config)) return;
+  const v = S.view[stage];
+  const k = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+  let handled = true;
+  if (v.picker) {
+    const list = S.config.protocol[v.picker.decision === "include" ? "include" : "exclude"];
+    if (/^[1-9]$/.test(k)) {
+      const x = list[Number(k) - 1];
+      if (x) togglePick(stage, x.id);
+    } else if (k === "Enter") commitPick(stage);
+    else if (k === "Escape") cancelPick(stage);
+    else if (k === "i") {
+      if (v.picker.decision === "include") commitPick(stage);
+      else openPicker(stage, "include");
+    } else if (k === "e" || k === "r") {
+      if (v.picker.decision === "exclude") commitPick(stage);
+      else openPicker(stage, "exclude");
+    } else if (k === "m") act(stage, "maybe");
+    else if (k === "u" || k === "0") act(stage, null);
+    else if (k === "n" && stage === "ft") act(stage, "not-retrieved");
+    else if (k === "j" || k === "ArrowDown") move(stage, +1);
+    else if (k === "k" || k === "ArrowUp") move(stage, -1);
+    else handled = false;
+  } else if (k === "i") act(stage, "include");
+  else if (k === "e" || k === "r") act(stage, "exclude");
+  else if (k === "m") act(stage, "maybe");
+  else if (k === "u" || k === "0") act(stage, null);
+  else if (k === "n" && stage === "ft") act(stage, "not-retrieved");
+  else if (k === "j" || k === "ArrowDown") move(stage, +1);
+  else if (k === "k" || k === "ArrowUp") move(stage, -1);
+  else if (k === "o" && stage === "ft") {
+    if (v.current != null) openFile(v.current);
+  } else if (k === "/") {
+    const s = $(`search-${stage}`);
+    if (s) s.focus();
+  } else if (/^[1-9]$/.test(k)) toast("Press I (include) or E (exclude) first, then pick the criteria with 1–9.");
+  else handled = false;
+  if (handled) e.preventDefault();
+}

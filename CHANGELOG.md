@@ -1,0 +1,28 @@
+# Changelog
+
+All notable changes are listed here. Versions follow [Semantic Versioning](https://semver.org/).
+
+## [0.2.0] - 2026-12-17
+
+### Added
+- **Protocol step.** Objective, research questions (RQ1…), inclusion criteria (IC1…), exclusion criteria (EC1…) and an optional external registry ID (PROSPERO, OSF). Title/abstract and full-text screening stay locked until the protocol is registered. Later changes are dated amendments with a required reason.
+- **Reasons on every decision.** Include cites inclusion criteria, exclude cites exclusion criteria, at both screening stages. Several criteria can be ticked; the first is the primary reason counted in the PRISMA diagram.
+- Three-pane screening layout: filters (decision, criterion, source, keyword), record list with decision labels and cited criteria, record pane with highlighted keywords.
+- Undo (`Ctrl+Z`), keyboard shortcut overview (`?`), "next record after a decision" switch.
+- "The whole collection is one search" source mode for collections without subcollections.
+- Search date and search string per source; protocol export as Markdown; PNG export.
+
+### Changed
+- The review window is now a six-step stepper (Protocol, Sources, Deduplication, Title/abstract, Full text, PRISMA report) instead of tabs.
+- All dropdowns, menus, switches and dialogs are drawn by the plugin. Native popups opened without a themed background in Zotero windows.
+- Reason tags hold criterion IDs (`prisma:<code>:ft-reason=EC2,EC1`) instead of free text. Free-text reasons from 0.1 are still read and flagged as "not in the protocol".
+- Item context menu: include/exclude asks for a criterion; full-text entries no longer set the title/abstract decision.
+- Plugin ID is now `zotero-prisma@n0t1cs.github.io`. Uninstall a 0.1 build before installing.
+
+## [0.1.0] - 2026-12-17
+
+### Added
+- First version: sources from subcollections or the Library Catalog field, deduplication (DOI, PMID, title + year), title/abstract and full-text screening, PRISMA 2020 flow diagram (SVG), decision log CSV, counts JSON, review note.
+
+[0.2.0]: https://github.com/n0t1cs/zotero-prisma/releases/tag/v0.2.0
+[0.1.0]: https://github.com/n0t1cs/zotero-prisma/commits/main

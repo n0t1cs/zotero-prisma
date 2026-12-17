@@ -1,0 +1,18 @@
+{
+  "addons": {
+    "zotero-prisma@n0t1cs.github.io": {
+      "updates": [
+        {
+          "version": "0.2.0",
+          "update_link": "https://github.com/n0t1cs/zotero-prisma/releases/download/v0.2.0/zotero-prisma-0.2.0.xpi",
+          "applications": {
+            "zotero": {
+              "strict_min_version": "9.999",
+              "strict_max_version": "10.0.*"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

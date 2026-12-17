@@ -1,0 +1,295 @@
+"use strict";
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const C = require("../content/core.js");
+const D = require("../content/diagram.js");
+
+const P = (code, body) => `prisma:${code}:${body}`;
+
+test("tag codec: parse + edits round-trip", () => {
+  let tags = ["foo", P("sr", "ta=include"), P("sr", "dup"), P("other", "ta=exclude")];
+  let d = C.parseDecision(tags, "sr");
+  assert.equal(d.ta, "include");
+  assert.equal(d.dup, true);
+  assert.equal(d.ft, null);
+
+  let e = C.tagEdits(tags, "sr", "ta", "exclude");
+  assert.deepEqual(e, { remove: [P("sr", "ta=include")], add: [P("sr", "ta=exclude")] });
+  tags = tags.filter((t) => !e.remove.includes(t)).concat(e.add);
+  assert.equal(C.parseDecision(tags, "sr").ta, "exclude");
+  assert.equal(C.parseDecision(tags, "other").ta, "exclude", "other review untouched");
+
+  e = C.tagEdits(tags, "sr", "dup", false);
+  assert.deepEqual(e, { remove: [P("sr", "dup")], add: [] });
+  e = C.tagEdits(tags, "sr", "ta", null);
+  assert.deepEqual(e, { remove: [P("sr", "ta=exclude")], add: [] });
+  e = C.tagEdits(tags, "sr", "ft-reason", "  Wrong   population ");
+  assert.deepEqual(e.add, [P("sr", "ft-reason=Wrong population")]);
+  assert.throws(() => C.tagEdits(tags, "sr", "ta", "yes"));
+  assert.throws(() => C.tagEdits(tags, "sr", "bogus", "x"));
+});
+
+test("tag codec: conflicting values are reported", () => {
+  const d = C.parseDecision([P("sr", "ta=include"), P("sr", "ta=exclude")], "sr");
+  assert.deepEqual(d.conflicts, ["ta"]);
+});
+
+test("column status", () => {
+  assert.equal(C.columnStatus([P("sr", "ta=include")]), "TA include");
+  assert.equal(C.columnStatus([P("sr", "ta=include"), P("sr", "ft=exclude")]), "FT exclude");
+  assert.equal(C.columnStatus([P("a", "dup"), P("b", "ta=maybe")]), "a: duplicate; b: TA maybe");
+  assert.equal(C.columnStatus(["unrelated"]), "");
+});
+
+test("codes", () => {
+  assert.equal(C.slugCode("Ácute Kidney Injury — SR 2026"), "acute-kidney-inj");
+  assert.ok(C.isValidCode("sr1"));
+  assert.ok(!C.isValidCode("-x"));
+  assert.ok(!C.isValidCode("Has Caps"));
+  assert.equal(C.slugCode("!!!"), "review");
+});
+
+test("normalisation", () => {
+  assert.equal(C.normDOI("https://doi.org/10.1000/ABC.123."), "10.1000/abc.123");
+  assert.equal(C.normDOI("doi: 10.1016/j.x.2020.01.002"), "10.1016/j.x.2020.01.002");
+  assert.equal(C.normDOI("not a doi"), "");
+  assert.equal(C.extractPMID("foo\nPMID: 123456\nPMCID: PMC1"), "123456");
+  assert.equal(C.normTitle("The <i>Effect</i> of Café-au-lait: A RCT!"), "theeffectofcafeaulaitarct");
+  assert.equal(C.normTitle("糖尿病の研究"), "糖尿病の研究");
+  assert.equal(C.parseYear("2020-05-01 May 2020"), 2020);
+  assert.equal(C.parseYear(""), null);
+});
+
+test("dedup: DOI, PMID, title+year, DOI conflict", () => {
+  const T = "Effect of exercise on depressive symptoms in older adults";
+  const recs = [
+    { id: 1, doi: "10.1/a", title: T, year: 2020, score: 5, dateAdded: "2024-01-01" },
+    { id: 2, doi: "10.1/a", title: T.toUpperCase(), year: 2020, score: 2, dateAdded: "2024-01-02" },
+    { id: 3, doi: "", title: T + ".", year: 2021, score: 1, dateAdded: "2024-01-03" },
+    { id: 4, doi: "10.1/preprint", title: T, year: 2020, score: 9, dateAdded: "2024-01-04" }, // conflicting DOI
+    { id: 5, doi: "", pmid: "99", title: "Short", year: 2019, score: 1, dateAdded: "2024-01-05" },
+    { id: 6, doi: "", pmid: "99", title: "Short title", year: 2019, score: 3, dateAdded: "2024-01-06" },
+    { id: 7, doi: "", title: T, year: 2015, score: 1, dateAdded: "2024-01-07" }, // year too far
+  ];
+  const groups = C.findDuplicateGroups(recs);
+  const sets = groups.map((g) => g.ids.slice().sort((a, b) => a - b));
+  assert.deepEqual(sets, [[1, 2, 3], [5, 6]]);
+  assert.equal(groups[0].keepId, 1, "highest score kept");
+  assert.equal(groups[1].keepId, 6);
+  assert.ok(groups[0].reasons.includes("DOI") && groups[0].reasons.includes("title+year"));
+  assert.deepEqual(groups[1].reasons, ["PMID"]);
+});
+
+function rec(id, sources, tags, code = "sr") {
+  return { id, key: `K${id}`, title: `T${id}`, creators: "", year: 2020, venue: "", doi: "", sources, decision: C.parseDecision(tags, code) };
+}
+
+test("flow: PRISMA 2020 arithmetic", () => {
+  const config = C.normalizeConfig({
+    code: "sr", name: "x", collectionKey: "ABC",
+    sources: {
+      PubMed: { type: "database", reported: 4 },
+      Scopus: { type: "database" },
+      CTgov: { type: "register" },
+      Citations: { type: "citation" },
+    },
+  });
+  const r = [
+    rec(1, ["PubMed", "Scopus"], [P("sr", "ta=include"), P("sr", "ft=include"), P("sr", "study=S1")]), // merged dup
+    rec(2, ["PubMed"], [P("sr", "dup")]),
+    rec(3, ["PubMed"], [P("sr", "auto")]),
+    rec(4, ["Scopus"], [P("sr", "ta=exclude")]),
+    rec(5, ["Scopus"], [P("sr", "ta=include"), P("sr", "ft=not-retrieved")]),
+    rec(6, ["CTgov"], [P("sr", "ta=include"), P("sr", "ft=exclude"), P("sr", "ft-reason=Wrong outcome")]),
+    rec(7, ["PubMed"], [P("sr", "ta=include"), P("sr", "ft=include"), P("sr", "study=S1")]), // 2nd report, same study
+    rec(8, ["Scopus"], [P("sr", "ta=maybe")]),
+    rec(9, ["Scopus"], []),
+    rec(10, ["Citations"], [P("sr", "ft=include")]),
+    rec(11, ["Citations"], [P("sr", "ft=exclude")]), // no reason
+    rec(12, ["Scopus"], [P("sr", "removed")]),
+  ];
+  const f = C.computeFlow(r, config);
+  const m = f.main;
+  assert.equal(m.identified, 11);
+  assert.equal(m.identifiedDatabases, 10);
+  assert.equal(m.identifiedRegisters, 1);
+  assert.deepEqual(m.databases.map((d) => [d.name, d.n]), [["PubMed", 4], ["Scopus", 6]]);
+  assert.equal(m.duplicatesMerged, 1);
+  assert.equal(m.duplicatesTagged, 1);
+  assert.equal(m.duplicates, 2);
+  assert.equal(m.automation, 1);
+  assert.equal(m.otherRemoved, 1);
+  assert.equal(m.screened, 7);
+  assert.equal(m.identified - m.duplicates - m.automation - m.otherRemoved, m.screened, "identified − removed = screened");
+  assert.equal(m.taExcluded, 1);
+  assert.equal(m.taMaybe, 1);
+  assert.equal(m.taUndecided, 1);
+  assert.equal(m.sought, 4);
+  assert.equal(m.notRetrieved, 1);
+  assert.equal(m.assessed, 3);
+  assert.equal(m.excluded, 1);
+  assert.deepEqual(m.excludedReasons, [{ id: "Wrong outcome", reason: "Wrong outcome", n: 1 }], "legacy free-text reason still read");
+  assert.equal(m.included, 2);
+  assert.equal(f.other.identified, 2);
+  assert.equal(f.other.byType.citation, 2);
+  assert.equal(f.other.sought, 2);
+  assert.equal(f.other.included, 1);
+  assert.deepEqual(f.other.excludedReasons, [{ id: C.NO_REASON, reason: C.NO_REASON, n: 1 }]);
+  assert.equal(f.included.reports, 3);
+  assert.equal(f.included.studies, 2, "reports 1 and 7 share study S1");
+  assert.equal(f.complete, false);
+  assert.ok(f.warnings.some((w) => /PubMed.*4 records in Zotero but 4/.test(w)) === false);
+  assert.ok(f.warnings.some((w) => /cite no criterion/.test(w)));
+  assert.ok(f.warnings.some((w) => /not registered/.test(w)));
+  assert.ok(f.warnings.some((w) => /title\/abstract decision/.test(w)));
+});
+
+test("flow: src= override and unassigned", () => {
+  const config = C.normalizeConfig({ code: "sr", name: "x", sources: { Web: { type: "website" } } });
+  const f = C.computeFlow([rec(1, [], [P("sr", "src=Web")]), rec(2, [], [])], config);
+  assert.equal(f.other.identified, 1);
+  assert.equal(f.main.identified, 1);
+  assert.ok(f.warnings.some((w) => /no source/.test(w)));
+});
+
+test("guess source types", () => {
+  assert.equal(C.guessSourceType("ClinicalTrials.gov"), "register");
+  assert.equal(C.guessSourceType("Citation searching"), "citation");
+  assert.equal(C.guessSourceType("Scopus"), "database");
+});
+
+test("review note round-trip", () => {
+  const cfg = C.normalizeConfig(C.defaultConfig({ name: `A <b>"tricky"</b> & 'name' — ü`, code: "sr", collectionKey: "ABCD2345" }));
+  cfg.protocol.exclude.push({ id: "EC1", text: "Reason with </pre> inside & stuff" });
+  cfg.protocol.rqs.push({ id: "RQ1", text: "What <works>?" });
+  cfg.protocol.seq.EC = 1;
+  cfg.protocol.seq.RQ = 1;
+  cfg.protocol.registeredAt = "2026-12-17T10:00:00.000Z";
+  cfg.protocol.amendments.push({ at: "2026-12-18T10:00:00.000Z", note: "Clarified EC1", changes: ["EC1 reworded"] });
+  cfg.sources["Web of Science"] = { type: "database", reported: 120, date: "2026-12-01", query: "TS=(\"a\" AND b)" };
+  const html = C.renderReviewNote(cfg, null);
+  const back = C.parseReviewNote(html);
+  assert.deepEqual(back, cfg);
+  assert.ok(html.includes("<b>EC1</b> Reason with &lt;/pre&gt; inside"), "protocol rendered for humans");
+  // note-editor may add attributes / wrap in <code>, and use numeric entities
+  const mangled = html.replace("<pre>", '<pre class="x"><code>').replace("</pre>", "</code></pre>").replace(/&quot;/g, "&#34;");
+  assert.deepEqual(C.parseReviewNote(mangled), cfg);
+  assert.equal(C.parseReviewNote("<p>nothing</p>"), null);
+  assert.equal(C.parseReviewNote(`<pre>${C.NOTE_MARKER} {broken</pre>`), null);
+});
+
+test("CSV escaping and formula guard", () => {
+  const config = C.normalizeConfig({ code: "sr", name: "x" });
+  const r = rec(1, ["PubMed"], [P("sr", "ta=exclude"), P("sr", "ta-reason=Not, \"primary\"")]);
+  r.title = "=HYPERLINK(\"x\")";
+  const csv = C.decisionsCSV([r], config);
+  const line = csv.split("\r\n")[1];
+  assert.ok(line.startsWith('K1,"\'=HYPERLINK(""x"")"'));
+  assert.ok(line.includes('"Not, ""primary"""'));
+});
+
+test("diagram renders consistent SVG", () => {
+  const config = C.normalizeConfig({ code: "sr", name: "x", sources: { Cit: { type: "citation" } } });
+  const f = C.computeFlow([
+    rec(1, ["PubMed"], [P("sr", "ta=include"), P("sr", "ft=exclude"), P("sr", "ft-reason=A very long exclusion reason that certainly needs to wrap across lines")]),
+    rec(2, ["Cit"], [P("sr", "ft=include")]),
+  ], config);
+  const svg = D.render(f, { title: "Review & <test>" });
+  assert.ok(svg.startsWith("<svg"));
+  assert.ok(svg.includes("Review &amp; &lt;test&gt;"));
+  assert.ok(svg.includes("Identification of studies via other methods"));
+  assert.ok(!/NaN|undefined/.test(svg));
+  const noOther = D.render(C.computeFlow([rec(1, ["PubMed"], [])], config));
+  assert.ok(!noOther.includes("other methods"));
+  assert.deepEqual(D.wrap("aaaa bbbb cccc", 9), ["aaaa bbbb", "cccc"]);
+});
+
+function protoConfig(extra) {
+  return C.normalizeConfig(Object.assign({
+    code: "sr", name: "x",
+    sources: { PubMed: { type: "database" } },
+    protocol: {
+      rqs: [{ id: "RQ1", text: "What?" }],
+      include: [{ id: "IC1", text: "Uses a SPAD sensor" }, { id: "IC2", text: "Robotics application" }],
+      exclude: [{ id: "EC1", text: "Not English" }, { id: "EC2", text: "Not peer reviewed" }],
+      registeredAt: "2026-12-17T10:00:00.000Z",
+    },
+  }, extra));
+}
+
+test("reasons: criterion IDs, legacy text, problems", () => {
+  assert.deepEqual(C.reasonList("EC2,EC1"), ["EC2", "EC1"]);
+  assert.deepEqual(C.reasonList(" IC1 , IC3 "), ["IC1", "IC3"]);
+  assert.deepEqual(C.reasonList("Wrong intervention, exposure"), ["Wrong intervention, exposure"]);
+  assert.deepEqual(C.reasonList(null), []);
+  assert.equal(C.reasonValue(["EC2", "EC1"]), "EC2,EC1");
+  assert.equal(C.reasonValue([]), null);
+  const cfg = protoConfig();
+  assert.equal(C.reasonLabel(cfg, "EC2"), "EC2: Not peer reviewed");
+  assert.equal(C.reasonLabel(cfg, "free text"), "free text");
+  assert.equal(C.reasonProblem(cfg, "include", ["IC1", "IC2"]), null);
+  assert.equal(C.reasonProblem(cfg, "include", []), "missing");
+  assert.equal(C.reasonProblem(cfg, "exclude", ["IC1"]), "wrong-kind");
+  assert.equal(C.reasonProblem(cfg, "exclude", ["EC9"]), "unknown");
+  assert.equal(C.reasonProblem(cfg, "maybe", []), null);
+  const d = C.parseDecision([P("sr", "ta=include"), P("sr", "ta-reason=IC2,IC1")], "sr");
+  assert.deepEqual(d.taReasons, ["IC2", "IC1"]);
+  const e = C.tagEdits([], "sr", "ft-reason", C.reasonValue(["EC1", "EC2"]));
+  assert.deepEqual(e.add, [P("sr", "ft-reason=EC1,EC2")]);
+});
+
+test("protocol: normalisation, readiness, IDs, diff, markdown", () => {
+  const empty = C.normalizeConfig({ code: "sr", name: "x" });
+  assert.equal(C.isRegistered(empty), false);
+  assert.deepEqual(C.protocolProblems(empty).length, 3);
+  const cfg = protoConfig();
+  assert.equal(C.isRegistered(cfg), true);
+  assert.deepEqual(C.protocolProblems(cfg), []);
+  assert.equal(cfg.taReasons, undefined, "free-text reason lists are gone");
+  cfg.protocol.include.push({ id: "IC3", text: "" });
+  assert.deepEqual(C.protocolProblems(cfg), ["IC3 is empty: write it or remove it."]);
+  // junk is dropped, seq never goes below the highest ID
+  const n = C.normalizeProtocol({ rqs: [{ id: "RQ2", text: " a \n b " }, { id: "RQ2", text: "dup" }, { id: "Q", text: "bad" }], seq: { RQ: 7 } });
+  assert.deepEqual(n.rqs, [{ id: "RQ2", text: "a b" }]);
+  assert.equal(n.seq.RQ, 7);
+  assert.equal(C.nextProtocolId(n, "RQ"), "RQ8");
+  const before = protoConfig().protocol;
+  const after = JSON.parse(JSON.stringify(before));
+  after.include[1].text = "Mobile robotics application";
+  after.exclude.push({ id: "EC3", text: "No evaluation" });
+  after.rqs = [];
+  assert.deepEqual(C.protocolDiff(before, after), ["RQ1 removed", "IC2 reworded", "EC3 added"]);
+  const md = C.protocolMarkdown(protoConfig());
+  assert.ok(md.includes("Registered: 2026-12-17"));
+  assert.ok(md.includes("- **EC2** Not peer reviewed"));
+});
+
+test("flow: reasons cite protocol criteria; primary reason counted", () => {
+  const cfg = protoConfig();
+  const r = [
+    rec(1, ["PubMed"], [P("sr", "ta=include"), P("sr", "ta-reason=IC1"), P("sr", "ft=exclude"), P("sr", "ft-reason=EC2,EC1")]),
+    rec(2, ["PubMed"], [P("sr", "ta=exclude"), P("sr", "ta-reason=EC1")]),
+    rec(3, ["PubMed"], [P("sr", "ta=include")]), // missing reason
+    rec(4, ["PubMed"], [P("sr", "ta=exclude"), P("sr", "ta-reason=IC1")]), // wrong kind
+    rec(5, ["PubMed"], [P("sr", "ta=include"), P("sr", "ta-reason=IC1,IC2"), P("sr", "ft=include"), P("sr", "ft-reason=IC1,IC2")]),
+    rec(6, ["PubMed"], [P("sr", "ta=exclude"), P("sr", "ta-reason=EC9")]), // unknown
+  ];
+  const f = C.computeFlow(r, cfg);
+  assert.deepEqual(f.main.excludedReasons, [{ id: "EC2", reason: "EC2: Not peer reviewed", n: 1 }]);
+  assert.deepEqual(f.main.taExcludedReasons.map((x) => [x.id, x.n]), [["EC1", 1], ["EC9", 1], ["IC1", 1]]);
+  assert.deepEqual(f.reasonIssues, { missing: 1, unknown: 1, "wrong-kind": 1 });
+  assert.equal(f.complete, false);
+  assert.ok(!f.warnings.some((w) => /not registered/.test(w)));
+
+  const ok = C.computeFlow([r[0], r[1], r[4]], cfg);
+  assert.deepEqual(ok.reasonIssues, { missing: 0, unknown: 0, "wrong-kind": 0 });
+  assert.equal(ok.complete, true, "registered + every decision has a valid reason");
+  const csv = C.decisionsCSV([r[0]], cfg).split("\r\n")[1];
+  assert.ok(csv.includes('exclude,"EC2, EC1",EC2: Not peer reviewed; EC1: Not English,'), csv);
+});
+
+test("config: source modes", () => {
+  assert.equal(C.normalizeConfig({ code: "sr", name: "x", collectionKey: "K", sourceMode: "single", singleSource: " Scopus " }).singleSource, "Scopus");
+  assert.equal(C.normalizeConfig({ code: "sr", name: "x", sourceMode: "subcollection" }).sourceMode, "libraryCatalog", "no collection, no subcollections");
+  assert.equal(C.normalizeConfig({ code: "sr", name: "x", sourceMode: "bogus", collectionKey: "K" }).sourceMode, "subcollection");
+});

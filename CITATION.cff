@@ -1,0 +1,17 @@
+cff-version: 1.2.0
+message: "If you use this plugin in a systematic review, please cite it as below."
+type: software
+title: "PRISMA Review Pipeline for Zotero"
+abstract: "A Zotero 10 plugin that runs a PRISMA 2020 systematic-review pipeline on a Zotero library or collection: registered protocol, identification, deduplication, title/abstract and full-text screening with criterion-based reasons, and the PRISMA 2020 flow diagram."
+authors:
+  - alias: n0t1cs
+version: 0.2.0
+date-released: 2026-12-17
+license: AGPL-3.0-or-later
+repository-code: "https://github.com/n0t1cs/zotero-prisma"
+keywords:
+  - Zotero
+  - PRISMA 2020
+  - systematic review
+  - screening
+  - evidence synthesis

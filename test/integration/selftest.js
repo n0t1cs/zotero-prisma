@@ -1,0 +1,284 @@
+/* Integration self-test for zotero-prisma. Runs once in a throwaway profile, writes result.json, quits. */
+var OUT = "@OUT@";
+var PLUGIN = "@PLUGIN@";
+var consoleErrors = [];
+var listener;
+
+function install() {}
+function uninstall() {}
+function shutdown() {}
+function onMainWindowLoad() {}
+function onMainWindowUnload() {}
+
+function startup() {
+  listener = {
+    observe(m) {
+      try {
+        const s = (m.message || String(m));
+        if (/zotero-prisma[@/]|\[PRISMA\]/.test(s + " " + (m.sourceName || ""))) {
+          consoleErrors.push(`${m.sourceName || ""}:${m.lineNumber || ""} ${s}`.slice(0, 600));
+        }
+      } catch (e) {}
+    },
+  };
+  Services.console.registerListener(listener);
+  run()
+    .catch((e) => write({ fatal: `${e}\n${e && e.stack}`, consoleErrors }))
+    .finally(() => setTimeout(() => Services.startup.quit(Services.startup.eForceQuit), 800));
+}
+
+async function write(obj) {
+  await IOUtils.writeUTF8(OUT, JSON.stringify(obj, null, 2));
+}
+
+async function waitFor(fn, ms = 20000, label = "") {
+  const t = Date.now();
+  while (Date.now() - t < ms) {
+    let v;
+    try { v = fn(); } catch (e) {}
+    if (v) return v;
+    await Zotero.Promise.delay(100);
+  }
+  throw new Error(`timeout waiting for ${label || fn}`);
+}
+
+async function run() {
+  const R = { checks: [] };
+  const ok = (name, cond, extra) => R.checks.push({ name, pass: !!cond, extra: cond ? undefined : extra });
+  await Zotero.uiReadyPromise;
+  await waitFor(() => Zotero.PrismaPipeline, 20000, "PrismaPipeline");
+  ok("plugin started (Zotero.PrismaPipeline)", true);
+  R.zoteroVersion = Zotero.version;
+
+  Services.scriptloader.loadSubScript(PLUGIN + "content/core.js");
+  Services.scriptloader.loadSubScript(PLUGIN + "content/adapter.js");
+  const Core = PrismaCore;
+  const A = createPrismaAdapter(Zotero, Core);
+  const libraryID = Zotero.Libraries.userLibraryID;
+
+  const mkColl = async (name, parentID) => {
+    const c = new Zotero.Collection();
+    c.libraryID = libraryID;
+    c.name = name;
+    if (parentID) c.parentID = parentID;
+    await c.saveTx();
+    return c;
+  };
+  const root = await mkColl("SR Test");
+  const pub = await mkColl("PubMed", root.id);
+  const sco = await mkColl("Scopus", root.id);
+  const cit = await mkColl("Citation searching", root.id);
+  const mkItem = async (title, o) => {
+    const it = new Zotero.Item("journalArticle");
+    it.libraryID = libraryID;
+    it.setField("title", title);
+    if (o.doi) it.setField("DOI", o.doi);
+    it.setField("date", String(o.year || 2020));
+    it.setField("abstractNote", "Exercise and depression in older adults: a randomised trial.");
+    it.setCreators([{ firstName: "Ann", lastName: "Smith", creatorType: "author" }]);
+    it.setCollections(o.colls.map((c) => c.id));
+    await it.saveTx();
+    return it;
+  };
+  const I = {};
+  I.A = await mkItem("Merged item present in two databases", { doi: "10.1000/a", colls: [pub, sco] });
+  I.B = await mkItem("Unmerged duplicate by DOI", { doi: "10.1000/b", colls: [pub] });
+  I.C = await mkItem("UNMERGED DUPLICATE BY DOI", { doi: "https://doi.org/10.1000/B", colls: [sco] });
+  I.D = await mkItem("Title only duplicate for the deduplication test", { year: 2020, colls: [pub] });
+  I.E = await mkItem("Title-only duplicate for the deduplication test.", { year: 2021, colls: [sco] });
+  I.F = await mkItem("Randomised trial of something relevant", { doi: "10.1000/f", colls: [pub] });
+  I.G = await mkItem("Irrelevant paper on another topic", { doi: "10.1000/g", colls: [sco] });
+  I.H = await mkItem("Paper that will not be retrieved", { doi: "10.1000/h", colls: [pub] });
+  I.I = await mkItem("Paper found by citation searching", { doi: "10.1000/i", colls: [cit] });
+  const stray = new Zotero.Item("note");
+  stray.libraryID = libraryID;
+  stray.setNote("<p>unrelated standalone note</p>");
+  stray.setCollections([root.id]);
+  await stray.saveTx();
+
+  const config = Core.normalizeConfig(Object.assign(Core.defaultConfig({ name: "Self test <&>", code: "st", collectionKey: root.key }), {
+    protocol: {
+      objective: "Self test",
+      rqs: [{ id: "RQ1", text: "Does it work?" }],
+      include: [{ id: "IC1", text: "Primary study" }, { id: "IC2", text: "Relevant outcome" }],
+      exclude: [{ id: "EC1", text: "Not primary" }, { id: "EC2", text: "Wrong population" }],
+      registeredAt: new Date().toISOString(),
+    },
+  }));
+  let note = await A.saveReview(libraryID, config, null, null);
+  const found = await A.findReview(libraryID, root.key);
+  ok("config note round-trip", found.review && found.review.config.name === "Self test <&>" && found.review.note.id === note.id, found.review && found.review.config);
+  ok("config note stored in review collection", note.getCollections().includes(root.id));
+
+  let recs = await A.loadRecords(config, libraryID);
+  ok("9 regular records in scope (notes ignored)", recs.length === 9, recs.length);
+  const rA = recs.find((r) => r.id === I.A.id);
+  ok("merged item has 2 sources", rA && rA.sources.join() === "PubMed,Scopus", rA && rA.sources);
+  const rC = recs.find((r) => r.id === I.C.id);
+  ok("DOI normalised from URL form", rC && rC.doi === "10.1000/b", rC && rC.doi);
+  for (const r of recs) for (const s of Core.effectiveSources(r)) if (!config.sources[s]) config.sources[s] = { type: Core.guessSourceType(s), reported: null };
+  ok("citation source type guessed", config.sources["Citation searching"].type === "citation", config.sources);
+
+  const groups = Core.findDuplicateGroups(recs.filter((r) => Core.classify(r, config).origin === "main"));
+  const key = (a) => JSON.stringify(a.slice().sort((x, y) => x - y));
+  const gs = groups.map((g) => key(g.ids));
+  ok("dedup finds B/C (DOI) and D/E (title+year)", groups.length === 2 && gs.includes(key([I.B.id, I.C.id])) && gs.includes(key([I.D.id, I.E.id])), groups);
+  await A.applyFields(groups.flatMap((g) => g.ids.filter((id) => id !== g.keepId)), "st", { dup: true });
+  await A.applyFields([I.A.id, I.F.id, I.H.id], "st", { ta: "include", "ta-reason": "IC1" });
+  await A.applyFields([I.G.id], "st", { ta: "exclude", "ta-reason": "EC1" });
+  await A.applyFields(groups.map((g) => g.keepId), "st", { ta: "exclude", "ta-reason": "EC1,EC2" });
+  await A.applyFields([I.A.id], "st", { ft: "include", "ft-reason": "IC1,IC2", study: "S1" });
+  await A.applyFields([I.F.id], "st", { ft: "exclude", "ft-reason": "EC2" });
+  await A.applyFields([I.H.id], "st", { ft: "not-retrieved" });
+  await A.applyFields([I.I.id], "st", { ft: "include", "ft-reason": "IC2" });
+
+  recs = await A.loadRecords(config, libraryID);
+  const flow = Core.computeFlow(recs, config);
+  const m = flow.main;
+  ok("flow numbers match hand count",
+    m.identified === 9 && m.duplicates === 3 && m.screened === 6 && m.taExcluded === 3 && m.sought === 3
+    && m.notRetrieved === 1 && m.assessed === 2 && m.excluded === 1 && flow.other.identified === 1
+    && flow.included.reports === 2 && flow.included.studies === 2 && flow.complete, flow);
+  ok("FT exclusion counted under its criterion", flow.main.excludedReasons.length === 1 && flow.main.excludedReasons[0].reason === "EC2: Wrong population", flow.main.excludedReasons);
+  ok("tags written on item", I.F.getTags().map((t) => t.tag).sort().join("|") === "prisma:st:ft-reason=EC2|prisma:st:ft=exclude|prisma:st:ta-reason=IC1|prisma:st:ta=include", I.F.getTags());
+
+  note = await A.saveReview(libraryID, config, flow, note);
+  const again = await A.findReview(libraryID, root.key);
+  ok("note re-read after summary write", again.review && again.review.config.sources["Citation searching"].type === "citation" && again.duplicates === 0);
+  ok("protocol survives the note round-trip", again.review && Core.isRegistered(again.review.config) && again.review.config.protocol.exclude[1].text === "Wrong population");
+  ok("review note shows the protocol", /Research questions/.test(note.getNote()) && /<b>EC2<\/b> Wrong population/.test(note.getNote()), note.getNote().slice(0, 800));
+
+  const win = Zotero.getMainWindow();
+  const msgs = await win.document.l10n.formatMessages([{ id: "zprisma-menu-tools" }, { id: "zprisma-menu-ft-exclude" }]);
+  ok("FTL strings resolve in main window", msgs.every((x) => x && x.attributes && x.attributes.some((a) => /PRISMA|Full text/.test(a.value))), msgs);
+
+  const cols = Zotero.ItemTreeManager.getCustomColumns();
+  const col = cols.find((c) => /prisma-status/.test(c.dataKey));
+  ok("item tree column registered", !!col, cols.map((c) => c.dataKey));
+  if (col) {
+    const cell = Zotero.ItemTreeManager.getCustomCellData(I.F, col.dataKey);
+    ok("column cell value", cell === "FT exclude", cell);
+  }
+
+  // collection context menu: build it and look for our item
+  await waitFor(() => win.ZoteroPane && win.ZoteroPane.collectionsView, 10000, "collectionsView");
+  await win.ZoteroPane.collectionsView.selectCollection(root.id);
+  await Zotero.Promise.delay(500);
+  const rows = win.ZoteroPane.getCollectionTreeRows();
+  ok("collection selected", rows.length === 1 && rows[0].isCollection() && rows[0].ref.key === root.key, rows.length);
+  const cmenu = win.document.getElementById("zotero-collectionmenu");
+  try {
+    await win.ZoteroPane.buildCollectionContextMenu();
+  } catch (e) {
+    R.buildMenuError = String(e);
+  }
+  const ours = cmenu ? [...cmenu.querySelectorAll(".zotero-custom-menu, [data-l10n-id^='zprisma']")] : [];
+  R.collectionMenu = ours.map((e) => ({ id: e.dataset.l10nId, hidden: e.hidden }));
+  ok("collection context menu has 'Open PRISMA Review…'", ours.some((e) => e.dataset.l10nId === "zprisma-menu-open-review" && !e.hidden), R.collectionMenu);
+
+  // Item submenu needs the review cache: invalidate + warm
+  Zotero.PrismaPipeline.invalidate();
+  await A.findReviews(libraryID);
+
+  // leave G undecided to test keyboard screening in the window
+  await A.applyFields([I.G.id], "st", { ta: null });
+
+  const rw = Zotero.PrismaPipeline.openReview(win, libraryID, root.key);
+  await waitFor(() => rw.document && rw.document.readyState === "complete", 15000, "review window load");
+  await waitFor(() => (rw.document.getElementById("pipeline").textContent || "").length > 0, 15000, "pipeline text");
+  R.pipeline = rw.document.getElementById("pipeline").textContent;
+  ok("review window loaded existing review", /Identified 10/.test(R.pipeline) && /included 2 studies/.test(R.pipeline), R.pipeline);
+  ok("window title", /Self test/.test(rw.document.title), rw.document.title);
+
+  R.tabs = {};
+  const step = (tab) => rw.document.querySelector(`#steps button[data-tab="${tab}"]`).click();
+  for (const tab of ["protocol", "sources", "dedup", "ta", "ft", "report"]) {
+    step(tab);
+    await Zotero.Promise.delay(400);
+    R.tabs[tab] = { status: rw.document.getElementById("status").textContent, statusClass: rw.document.getElementById("status").className, chars: rw.document.getElementById("main").textContent.length };
+  }
+  ok("no step rendered an error", Object.values(R.tabs).every((t) => t.statusClass !== "err" && t.chars > 50), R.tabs);
+  ok("report step shows an SVG diagram", !!rw.document.querySelector(".diagram-wrap svg"));
+  ok("no native <select> left in the window", rw.document.querySelectorAll("select").length === 0);
+
+  // dedup tab: scan button works on live data (all dups already tagged -> 0 groups)
+  step("dedup");
+  await Zotero.Promise.delay(200);
+  const findBtn = [...rw.document.querySelectorAll("button")].find((b) => b.textContent === "Find duplicates");
+  findBtn.click();
+  await Zotero.Promise.delay(300);
+  ok("dedup scan runs in window", /Duplicate scan: 0 groups/.test(rw.document.getElementById("status").textContent), rw.document.getElementById("status").textContent);
+
+  // TA keyboard: G is the only undecided record. E opens the criteria picker and writes nothing yet.
+  step("ta");
+  await Zotero.Promise.delay(300);
+  const listRows = rw.document.querySelectorAll("#list-ta .rec");
+  ok("TA list shows the one undecided record", listRows.length === 1 && Number(listRows[0].dataset.id) === I.G.id, listRows.length);
+  const press = (k) => rw.document.dispatchEvent(new rw.KeyboardEvent("keydown", { key: k, bubbles: true }));
+  press("e");
+  await Zotero.Promise.delay(400);
+  ok("'e' opens the exclusion criteria picker without writing", !!rw.document.querySelector(".picker.exclude") && !I.G.getTags().some((t) => /prisma:st:ta=/.test(t.tag)));
+  press("Enter");
+  await Zotero.Promise.delay(400);
+  ok("Enter with no criterion picked writes nothing", !I.G.getTags().some((t) => /prisma:st:ta=/.test(t.tag)));
+  press("2");
+  press("1");
+  await Zotero.Promise.delay(200);
+  press("Enter");
+  await waitFor(() => I.G.getTags().some((t) => t.tag === "prisma:st:ta=exclude"), 5000, "keyboard decision");
+  ok("e, 2, 1, Enter excludes G citing EC2 (primary) and EC1", I.G.getTags().some((t) => t.tag === "prisma:st:ta-reason=EC2,EC1"), I.G.getTags());
+
+  // custom dropdown: the popup has its own opaque surface
+  rw.document.querySelector(".list-tools .dd").click();
+  await Zotero.Promise.delay(200);
+  const pop = rw.document.querySelector(".pop");
+  const bg = pop && rw.getComputedStyle(pop).backgroundColor;
+  ok("dropdown popup renders with an opaque background", !!pop && bg && !/rgba\(0, 0, 0, 0\)|transparent/.test(bg), bg);
+  press("Escape");
+
+  step("ft");
+  await Zotero.Promise.delay(300);
+  [...rw.document.querySelectorAll("#side-ft .facet")].find((b) => b.querySelector(".facet-label").textContent === "All").click();
+  await Zotero.Promise.delay(300);
+  const ftCount = rw.document.querySelectorAll("#list-ft .rec").length;
+  ok("FT list (all) has 4 reports", ftCount === 4, ftCount);
+  // external change -> notifier refresh: mark I (citation) excluded with reason key 2 via menu-equivalent call
+  await A.applyFields([I.I.id], "st", { ft: "exclude", "ft-reason": "EC2" });
+  await Zotero.Promise.delay(800);
+  R.pipelineAfterExternal = rw.document.getElementById("pipeline").textContent;
+  ok("window picks up external tag change via notifier", /included 1 studies/.test(R.pipelineAfterExternal), R.pipelineAfterExternal);
+
+  // PNG rasterisation path
+  try {
+    const png = await rw.svgToPNG(rw.currentSVG(), 1);
+    ok("PNG rasterisation produces a PNG", png && png.length > 1000 && png[0] === 0x89 && png[1] === 0x50, png && png.length);
+  } catch (e) {
+    ok("PNG rasterisation produces a PNG", false, String(e));
+  }
+
+  rw.close();
+  await Zotero.Promise.delay(300);
+
+  // a review whose protocol is not registered keeps screening locked
+  const locked = new Zotero.Collection();
+  locked.libraryID = libraryID;
+  locked.name = "Locked review";
+  await locked.saveTx();
+  await A.saveReview(libraryID, Core.normalizeConfig(Core.defaultConfig({ name: "Locked", code: "lk", collectionKey: locked.key })), null, null);
+  const lw = Zotero.PrismaPipeline.openReview(win, libraryID, locked.key);
+  await waitFor(() => lw.document && lw.document.readyState === "complete" && lw.document.querySelector("#steps .step"), 15000, "locked window");
+  await Zotero.Promise.delay(300);
+  ok("unregistered review opens on the protocol step", lw.document.querySelector("#steps .step.active").dataset.tab === "protocol");
+  lw.document.querySelector('#steps button[data-tab="ta"]').click();
+  await Zotero.Promise.delay(300);
+  ok("title/abstract step is locked until registration", !!lw.document.querySelector(".locked-view") && lw.document.querySelector('#steps button[data-tab="ta"]').classList.contains("locked"));
+  lw.close();
+  await Zotero.Promise.delay(300);
+  const finalNote = (await A.findReview(libraryID, root.key)).review;
+  ok("note summary saved on window close", finalNote && /Studies included: 1/.test(finalNote.note.getNote()), finalNote && finalNote.note.getNote().slice(0, 600));
+
+  R.consoleErrors = consoleErrors;
+  R.passed = R.checks.filter((c) => c.pass).length;
+  R.failed = R.checks.filter((c) => !c.pass).length;
+  await write(R);
+}

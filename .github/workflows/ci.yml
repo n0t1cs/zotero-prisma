@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+      - name: Syntax check
+        run: for f in bootstrap.js content/*.js test/*.js test/integration/*.js; do node --check "$f"; done
+      - name: Manifest and update.json agree
+        run: |
+          node -e '
+            const m = require("./manifest.json"), u = require("./update.json");
+            const id = m.applications.zotero.id, v = m.version;
+            const entry = (u.addons[id] || { updates: [] }).updates.find((x) => x.version === v);
+            if (!entry) throw new Error(`update.json has no entry for ${id} ${v}`);
+            if (!entry.update_link.includes(`/v${v}/`)) throw new Error(`update_link does not point at tag v${v}`);
+          '
+      - name: Unit tests
+        run: node --test test/core.test.js
+      - name: Build
+        run: ./build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xpi
+          path: build/*.xpi

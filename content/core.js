@@ -1,0 +1,831 @@
+/*
+ * PRISMA core — pure logic, no Zotero dependency.
+ * Loaded by the plugin (bootstrap scope), the review dialog (<script>), and Node tests (require).
+ *
+ * Storage model
+ *   Per-item decisions are Zotero tags, namespaced per review:  prisma:<code>:<field>
+ *     flags   : dup | auto | removed                (removed before screening)
+ *     values  : ta=include|exclude|maybe            (title/abstract)
+ *               ft=include|exclude|maybe|not-retrieved (full text)
+ *               ta-reason=<ids>   ft-reason=<ids>   study=<id>  src=<source name>
+ *   Reasons are protocol criterion IDs, comma-separated, primary first: ta-reason=IC1,IC3 / ft-reason=EC2.
+ *   (Free-text reasons from older versions are still read, as a single reason.)
+ *   Review configuration (including the registered protocol: research questions and eligibility
+ *   criteria) is JSON stored in a standalone note inside the review scope.
+ */
+(function (root, factory) {
+  const api = factory();
+  if (typeof module === "object" && module.exports) module.exports = api;
+  else root.PrismaCore = api;
+})(typeof globalThis !== "undefined" ? globalThis : this, function () {
+  "use strict";
+
+  const TAG_ROOT = "prisma";
+  const NOTE_MARKER = "PRISMA-REVIEW-CONFIG v1";
+  const SCHEMA = 1;
+
+  const SOURCE_TYPES = ["database", "register", "website", "organisation", "citation", "other"];
+  const MAIN_TYPES = new Set(["database", "register"]);
+  const TA_VALUES = ["include", "exclude", "maybe"];
+  const FT_VALUES = ["include", "exclude", "maybe", "not-retrieved"];
+  const FLAGS = ["dup", "auto", "removed"];
+  const SINGLE_KEYS = ["ta", "ta-reason", "ft", "ft-reason", "study"];
+  const UNASSIGNED = "(unassigned)";
+  const NO_REASON = "(no reason recorded)";
+  const MAX_TAG_LEN = 255;
+  const SOURCE_MODES = ["subcollection", "single", "libraryCatalog"];
+  /** Protocol lists: ID prefix -> key in config.protocol. */
+  const PROTOCOL_LISTS = { RQ: "rqs", IC: "include", EC: "exclude" };
+  const REASON_ID = /^(?:IC|EC)\d+$/;
+
+  const DEFAULT_FT_REASONS = [
+    "Wrong population",
+    "Wrong intervention / exposure",
+    "Wrong comparator",
+    "Wrong outcome",
+    "Wrong study design",
+    "Wrong publication type",
+    "Duplicate report",
+    "Language",
+  ];
+
+  // ---------------------------------------------------------------- tags
+
+  function tagPrefix(code) {
+    return `${TAG_ROOT}:${code}:`;
+  }
+
+  function isValidCode(code) {
+    return typeof code === "string" && /^[a-z0-9][a-z0-9-]{0,23}$/.test(code);
+  }
+
+  function slugCode(name) {
+    const s = String(name || "")
+      .normalize("NFKD")
+      .replace(/[̀-ͯ]/g, "")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 16)
+      .replace(/-+$/g, "");
+    return isValidCode(s) ? s : "review";
+  }
+
+  function cleanValue(v) {
+    return String(v == null ? "" : v).replace(/\s+/g, " ").trim();
+  }
+
+  function emptyDecision() {
+    return {
+      dup: false, auto: false, removed: false,
+      ta: null, taReason: null, taReasons: [], ft: null, ftReason: null, ftReasons: [], study: null,
+      src: [], conflicts: [],
+    };
+  }
+
+  /** Parse an item's tag names into the decision for one review. */
+  function parseDecision(tagNames, code) {
+    const p = tagPrefix(code);
+    const d = emptyDecision();
+    const seen = {};
+    for (const t of tagNames) {
+      if (typeof t !== "string" || !t.startsWith(p)) continue;
+      const body = t.slice(p.length);
+      if (FLAGS.includes(body)) { d[body] = true; continue; }
+      const eq = body.indexOf("=");
+      if (eq <= 0) continue;
+      const k = body.slice(0, eq);
+      const v = body.slice(eq + 1);
+      if (k === "src") { if (v) d.src.push(v); continue; }
+      if (!SINGLE_KEYS.includes(k)) continue;
+      if (k === "ta" && !TA_VALUES.includes(v)) continue;
+      if (k === "ft" && !FT_VALUES.includes(v)) continue;
+      if (seen[k] !== undefined && seen[k] !== v) d.conflicts.push(k);
+      seen[k] = v;
+      const field = { ta: "ta", "ta-reason": "taReason", ft: "ft", "ft-reason": "ftReason", study: "study" }[k];
+      d[field] = v;
+    }
+    d.taReasons = reasonList(d.taReason);
+    d.ftReasons = reasonList(d.ftReason);
+    return d;
+  }
+
+  // ---------------------------------------------------------------- reasons (protocol criteria)
+
+  /** Parse a reason tag value into a list: criterion IDs ("IC1,IC3"), or one legacy free-text reason. */
+  function reasonList(value) {
+    if (!value) return [];
+    const parts = String(value).split(",").map((x) => x.trim()).filter(Boolean);
+    return parts.length && parts.every((x) => REASON_ID.test(x)) ? parts : [cleanValue(value)];
+  }
+
+  /** Tag value for a list of reasons (primary first); null clears the tag. */
+  function reasonValue(list) {
+    const ids = (list || []).map(cleanValue).filter(Boolean);
+    return ids.length ? ids.join(",") : null;
+  }
+
+  /** Look up a criterion by ID in the protocol: { id, text, kind: 'include'|'exclude'|'rqs' } or null. */
+  function criterion(config, id) {
+    const p = config && config.protocol;
+    if (!p || !id) return null;
+    for (const key of Object.values(PROTOCOL_LISTS)) {
+      const hit = p[key].find((x) => x.id === id);
+      if (hit) return { id: hit.id, text: hit.text, kind: key };
+    }
+    return null;
+  }
+
+  /** Display label for a reason: "EC2: Not peer reviewed", or the legacy text unchanged. */
+  function reasonLabel(config, id) {
+    const c = criterion(config, id);
+    return c ? `${c.id}: ${c.text}` : String(id);
+  }
+
+  /** Reasons that fit a decision: include -> inclusion criteria, exclude -> exclusion criteria. */
+  function reasonKind(decision) {
+    return decision === "include" ? "include" : decision === "exclude" ? "exclude" : null;
+  }
+
+  /**
+   * Check the reasons recorded for one stage decision.
+   * Returns null when fine, else 'missing' | 'unknown' (ID not in protocol) | 'wrong-kind' (EC on an include…).
+   */
+  function reasonProblem(config, decision, reasons) {
+    const kind = reasonKind(decision);
+    if (!kind) return null;
+    if (!reasons || !reasons.length) return "missing";
+    for (const id of reasons) {
+      const c = criterion(config, id);
+      if (!c) return "unknown";
+      if (c.kind !== kind) return "wrong-kind";
+    }
+    return null;
+  }
+
+  // ---------------------------------------------------------------- protocol
+
+  function emptyProtocol() {
+    return {
+      objective: "", registry: "",
+      rqs: [], include: [], exclude: [],
+      registeredAt: null, amendments: [],
+      seq: { RQ: 0, IC: 0, EC: 0 },
+    };
+  }
+
+  function normalizeProtocol(p) {
+    const out = emptyProtocol();
+    if (!p || typeof p !== "object") return out;
+    out.objective = typeof p.objective === "string" ? p.objective : "";
+    out.registry = cleanValue(p.registry);
+    for (const [prefix, key] of Object.entries(PROTOCOL_LISTS)) {
+      const re = new RegExp(`^${prefix}\\d+$`);
+      const seen = new Set();
+      out[key] = (Array.isArray(p[key]) ? p[key] : [])
+        .map((x) => ({ id: cleanValue(x && x.id), text: String((x && x.text) || "").replace(/\s+/g, " ").trim() }))
+        .filter((x) => re.test(x.id) && !seen.has(x.id) && seen.add(x.id));
+      const maxN = out[key].reduce((m, x) => Math.max(m, Number(x.id.slice(2))), 0);
+      out.seq[prefix] = Math.max(maxN, Number(p.seq && p.seq[prefix]) || 0);
+    }
+    out.registeredAt = typeof p.registeredAt === "string" && p.registeredAt ? p.registeredAt : null;
+    out.amendments = (Array.isArray(p.amendments) ? p.amendments : [])
+      .filter((a) => a && a.at)
+      .map((a) => ({ at: String(a.at), note: String(a.note || ""), changes: Array.isArray(a.changes) ? a.changes.map(String) : [] }));
+    return out;
+  }
+
+  /** New criterion/RQ ID; IDs are never reused once the protocol is registered. */
+  function nextProtocolId(protocol, prefix) {
+    protocol.seq[prefix] = (protocol.seq[prefix] || 0) + 1;
+    return `${prefix}${protocol.seq[prefix]}`;
+  }
+
+  /** Before registration IDs are kept compact (RQ1..n) so the registered protocol reads cleanly. */
+  function renumberDraft(protocol) {
+    for (const [prefix, key] of Object.entries(PROTOCOL_LISTS)) {
+      protocol[key].forEach((x, i) => { x.id = `${prefix}${i + 1}`; });
+      protocol.seq[prefix] = protocol[key].length;
+    }
+  }
+
+  function isRegistered(config) {
+    return !!(config && config.protocol && config.protocol.registeredAt);
+  }
+
+  /** What is missing before the protocol can be registered (empty list = ready). */
+  function protocolProblems(config) {
+    const p = config.protocol;
+    const out = [];
+    if (!p.rqs.some((x) => x.text)) out.push("Add at least one research question.");
+    if (!p.include.some((x) => x.text)) out.push("Add at least one inclusion criterion.");
+    if (!p.exclude.some((x) => x.text)) out.push("Add at least one exclusion criterion.");
+    for (const key of Object.values(PROTOCOL_LISTS)) {
+      for (const x of p[key]) if (!x.text) out.push(`${x.id} is empty: write it or remove it.`);
+    }
+    return out;
+  }
+
+  /** Human-readable list of differences between two protocol versions (for the amendment log). */
+  function protocolDiff(before, after) {
+    const out = [];
+    if ((before.objective || "").trim() !== (after.objective || "").trim()) out.push("Objective changed");
+    if ((before.registry || "") !== (after.registry || "")) out.push("Registration ID changed");
+    for (const key of Object.values(PROTOCOL_LISTS)) {
+      const a = new Map(before[key].map((x) => [x.id, x.text]));
+      const b = new Map(after[key].map((x) => [x.id, x.text]));
+      for (const [id, text] of b) {
+        if (!a.has(id)) out.push(`${id} added`);
+        else if (a.get(id) !== text) out.push(`${id} reworded`);
+      }
+      for (const id of a.keys()) if (!b.has(id)) out.push(`${id} removed`);
+    }
+    return out;
+  }
+
+  /**
+   * Compute tag edits to set one field.
+   * field: 'dup'|'auto'|'removed' (value boolean) | 'ta'|'ft'|'ta-reason'|'ft-reason'|'study' (value string|null)
+   *        | 'src' (value string[]).
+   * Returns { remove: string[], add: string[] }.
+   */
+  function tagEdits(tagNames, code, field, value) {
+    const p = tagPrefix(code);
+    const remove = [];
+    const add = [];
+    if (FLAGS.includes(field)) {
+      const name = p + field;
+      const has = tagNames.includes(name);
+      if (value && !has) add.push(name);
+      if (!value && has) remove.push(name);
+      return { remove, add };
+    }
+    if (field === "src") {
+      const want = new Set((value || []).map(cleanValue).filter(Boolean).map((v) => truncateTag(`${p}src=${v}`)));
+      for (const t of tagNames) if (t.startsWith(`${p}src=`) && !want.has(t)) remove.push(t);
+      for (const t of want) if (!tagNames.includes(t)) add.push(t);
+      return { remove, add };
+    }
+    if (!SINGLE_KEYS.includes(field)) throw new Error(`Unknown PRISMA field: ${field}`);
+    const v = cleanValue(value);
+    if (field === "ta" && v && !TA_VALUES.includes(v)) throw new Error(`Invalid TA decision: ${v}`);
+    if (field === "ft" && v && !FT_VALUES.includes(v)) throw new Error(`Invalid FT decision: ${v}`);
+    const target = v ? truncateTag(`${p}${field}=${v}`) : null;
+    for (const t of tagNames) if (t.startsWith(`${p}${field}=`) && t !== target) remove.push(t);
+    if (target && !tagNames.includes(target)) add.push(target);
+    return { remove, add };
+  }
+
+  function truncateTag(t) {
+    return t.length > MAX_TAG_LEN ? t.slice(0, MAX_TAG_LEN) : t;
+  }
+
+  /** Short status for the item-tree column; covers every review the item takes part in. */
+  function columnStatus(tagNames) {
+    const byCode = new Map();
+    for (const t of tagNames) {
+      const m = /^prisma:([a-z0-9][a-z0-9-]{0,23}):/.exec(t);
+      if (m && !byCode.has(m[1])) byCode.set(m[1], null);
+    }
+    const parts = [];
+    for (const code of byCode.keys()) {
+      const d = parseDecision(tagNames, code);
+      let s = "";
+      if (d.dup) s = "duplicate";
+      else if (d.auto) s = "removed (automation)";
+      else if (d.removed) s = "removed (other)";
+      else if (d.ft) s = `FT ${d.ft}`;
+      else if (d.ta) s = `TA ${d.ta}`;
+      if (s) parts.push(byCode.size > 1 ? `${code}: ${s}` : s);
+    }
+    return parts.join("; ");
+  }
+
+  // ---------------------------------------------------------------- normalisation
+
+  function normDOI(s) {
+    if (!s) return "";
+    const d = String(s).trim().toLowerCase()
+      .replace(/^https?:\/\/(dx\.)?doi\.org\//, "")
+      .replace(/^doi:\s*/, "");
+    const m = /10\.\d{4,9}\/\S+/.exec(d);
+    return m ? m[0].replace(/[.,;:)\]}>]+$/, "") : "";
+  }
+
+  function extractPMID(extra) {
+    const m = /^\s*PMID:\s*(\d+)\s*$/im.exec(extra || "");
+    return m ? m[1] : "";
+  }
+
+  function extractDOIFromExtra(extra) {
+    const m = /^\s*DOI:\s*(\S+)\s*$/im.exec(extra || "");
+    return m ? normDOI(m[1]) : "";
+  }
+
+  function normTitle(s) {
+    return String(s || "")
+      .replace(/<[^>]+>/g, "")
+      .normalize("NFKD")
+      .replace(/[̀-ͯ]/g, "")
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}]+/gu, "");
+  }
+
+  function parseYear(s) {
+    const m = /(1[5-9]\d\d|20\d\d|21\d\d)/.exec(String(s || ""));
+    return m ? Number(m[1]) : null;
+  }
+
+  // ---------------------------------------------------------------- deduplication
+
+  /**
+   * Group likely duplicate records.
+   * records: [{ id, doi, pmid, title, year, score, dateAdded }]
+   *   score: completeness score (higher = better keeper); dateAdded: sortable string.
+   * Matching, in order: identical DOI, identical PMID, identical normalised title with year within ±1
+   * (or missing). Groups never merge two records carrying different DOIs (preprint vs article,
+   * erratum, companion papers), unless a shared PMID links them.
+   * Returns [{ ids, keepId, reasons: string[] }] for groups of size >= 2, largest first.
+   */
+  function findDuplicateGroups(records, opts) {
+    const minTitleLength = (opts && opts.minTitleLength) || 20;
+    const byId = new Map(records.map((r) => [r.id, r]));
+    const parent = new Map();
+    const dois = new Map();
+    const reasons = new Map();
+    for (const r of records) {
+      parent.set(r.id, r.id);
+      dois.set(r.id, new Set(r.doi ? [r.doi] : []));
+      reasons.set(r.id, new Set());
+    }
+    const find = (x) => {
+      while (parent.get(x) !== x) {
+        parent.set(x, parent.get(parent.get(x)));
+        x = parent.get(x);
+      }
+      return x;
+    };
+    const union = (a, b, reason, force) => {
+      const ra = find(a);
+      const rb = find(b);
+      if (ra === rb) { reasons.get(ra).add(reason); return; }
+      const da = dois.get(ra);
+      const db = dois.get(rb);
+      if (!force && da.size && db.size && ![...da].some((d) => db.has(d))) return;
+      parent.set(rb, ra);
+      for (const d of db) da.add(d);
+      for (const x of reasons.get(rb)) reasons.get(ra).add(x);
+      reasons.get(ra).add(reason);
+    };
+    const bucket = (keyFn) => {
+      const m = new Map();
+      for (const r of records) {
+        const k = keyFn(r);
+        if (!k) continue;
+        if (!m.has(k)) m.set(k, []);
+        m.get(k).push(r);
+      }
+      return m;
+    };
+
+    for (const list of bucket((r) => r.doi).values()) {
+      for (let i = 1; i < list.length; i++) union(list[0].id, list[i].id, "DOI", true);
+    }
+    for (const list of bucket((r) => r.pmid).values()) {
+      for (let i = 1; i < list.length; i++) union(list[0].id, list[i].id, "PMID", true);
+    }
+    const titleKey = (r) => {
+      const t = normTitle(r.title);
+      return t.length >= minTitleLength ? t : "";
+    };
+    for (const list of bucket(titleKey).values()) {
+      for (let i = 0; i < list.length; i++) {
+        for (let j = i + 1; j < list.length; j++) {
+          const ya = list[i].year;
+          const yb = list[j].year;
+          if (ya == null || yb == null || Math.abs(ya - yb) <= 1) union(list[i].id, list[j].id, "title+year", false);
+        }
+      }
+    }
+
+    const groups = new Map();
+    for (const r of records) {
+      const root = find(r.id);
+      if (!groups.has(root)) groups.set(root, []);
+      groups.get(root).push(r.id);
+    }
+    const out = [];
+    for (const [root, ids] of groups) {
+      if (ids.length < 2) continue;
+      const sorted = ids.map((id) => byId.get(id)).sort(keeperOrder);
+      out.push({ ids: sorted.map((r) => r.id), keepId: sorted[0].id, reasons: [...reasons.get(root)] });
+    }
+    out.sort((a, b) => b.ids.length - a.ids.length || String(a.keepId).localeCompare(String(b.keepId)));
+    return out;
+  }
+
+  function keeperOrder(a, b) {
+    return (b.score || 0) - (a.score || 0)
+      || String(a.dateAdded || "").localeCompare(String(b.dateAdded || ""))
+      || String(a.id).localeCompare(String(b.id), undefined, { numeric: true });
+  }
+
+  // ---------------------------------------------------------------- flow computation
+
+  function sourceType(config, name) {
+    const s = config.sources && config.sources[name];
+    return s && SOURCE_TYPES.includes(s.type) ? s.type : "database";
+  }
+
+  /** Initial type guess for a newly seen source name; the user can change it in Setup. */
+  function guessSourceType(name) {
+    const s = String(name || "").toLowerCase();
+    if (/regist|clinicaltrials|ictrp|ct\.gov|euctr|prospero/.test(s)) return "register";
+    if (/citation|snowball|reference list|backward|forward|hand ?search/.test(s)) return "citation";
+    if (/website|grey lit|gray lit/.test(s)) return "website";
+    if (/organi[sz]ation|expert|contact/.test(s)) return "organisation";
+    return "database";
+  }
+
+  /** Effective sources of a record: src= override tags win over scope-derived sources. */
+  function effectiveSources(rec) {
+    if (rec.decision.src.length) return rec.decision.src;
+    return rec.sources && rec.sources.length ? rec.sources : [UNASSIGNED];
+  }
+
+  /**
+   * Classify a record: origin 'main' (any database/register source) or 'other' (other methods only).
+   */
+  function classify(rec, config) {
+    const srcs = effectiveSources(rec);
+    const main = srcs.filter((s) => MAIN_TYPES.has(sourceType(config, s)));
+    return main.length
+      ? { origin: "main", sources: main }
+      : { origin: "other", sources: [srcs[0]] };
+  }
+
+  /** Removal before screening, by precedence. */
+  function removedAs(d) {
+    if (d.dup) return "dup";
+    if (d.auto) return "auto";
+    if (d.removed) return "removed";
+    return null;
+  }
+
+  /** Records awaiting a title/abstract decision (main origin, not removed). */
+  function inTAStage(rec, config) {
+    return classify(rec, config).origin === "main" && !removedAs(rec.decision);
+  }
+
+  /** Records sought for full-text retrieval. */
+  function inFTStage(rec, config) {
+    if (removedAs(rec.decision)) return false;
+    const c = classify(rec, config);
+    return c.origin === "other" || rec.decision.ta === "include";
+  }
+
+  function emptyFT() {
+    return { sought: 0, notRetrieved: 0, assessed: 0, excluded: 0, excludedReasons: [], included: 0, maybe: 0, undecided: 0 };
+  }
+
+  function tallyFT(bucket, d, reasonCounts) {
+    bucket.sought++;
+    if (d.ft === "not-retrieved") { bucket.notRetrieved++; return; }
+    bucket.assessed++;
+    if (d.ft === "include") bucket.included++;
+    else if (d.ft === "exclude") {
+      bucket.excluded++;
+      // PRISMA reports one reason per excluded report: the primary (first) one.
+      const r = d.ftReasons[0] || NO_REASON;
+      reasonCounts.set(r, (reasonCounts.get(r) || 0) + 1);
+    }
+    else if (d.ft === "maybe") bucket.maybe++;
+    else bucket.undecided++;
+  }
+
+  /** [{ id, reason (display label), n }] in protocol order, unknown reasons last. */
+  function sortedReasons(map, config) {
+    const order = config.protocol ? config.protocol.exclude.map((x) => x.id) : [];
+    const idx = new Map(order.map((r, i) => [r, i]));
+    return [...map.entries()]
+      .map(([id, n]) => ({ id, reason: id === NO_REASON ? NO_REASON : reasonLabel(config, id), n }))
+      .sort((a, b) => (idx.has(a.id) ? idx.get(a.id) : 1e9) - (idx.has(b.id) ? idx.get(b.id) : 1e9)
+        || b.n - a.n || a.reason.localeCompare(b.reason));
+  }
+
+  /**
+   * Compute PRISMA 2020 flow counts.
+   * records: [{ id, sources: string[], decision }]  (decision from parseDecision)
+   * Records identified = record-source memberships, so an item that sits in two source
+   * subcollections (e.g. after Zotero "Merge items") counts as 2 identified + 1 duplicate removed.
+   */
+  function computeFlow(records, config) {
+    const perSource = new Map();
+    const main = {
+      identified: 0, identifiedDatabases: 0, identifiedRegisters: 0,
+      databases: [], registers: [],
+      duplicates: 0, duplicatesMerged: 0, duplicatesTagged: 0, automation: 0, otherRemoved: 0,
+      screened: 0, taExcluded: 0, taMaybe: 0, taUndecided: 0,
+      ...emptyFT(),
+    };
+    const other = { identified: 0, byType: { website: 0, organisation: 0, citation: 0, other: 0 }, sources: [], flagged: 0, ...emptyFT() };
+    const mainReasons = new Map();
+    const otherReasons = new Map();
+    const taReasons = new Map();
+    const reasonIssues = { missing: 0, unknown: 0, "wrong-kind": 0 };
+    const checkReasons = (decision, reasons) => {
+      const p = reasonProblem(config, decision, reasons);
+      if (p) reasonIssues[p]++;
+    };
+    const studies = new Set();
+    let reportsWithoutStudy = 0;
+    const warnings = [];
+    let conflicts = 0;
+    let ftExcludeNoReason = 0;
+    let unassigned = 0;
+    let ftWithoutTA = 0;
+
+    for (const rec of records) {
+      const d = rec.decision;
+      if (d.conflicts.length) conflicts++;
+      const c = classify(rec, config);
+      if (c.sources.includes(UNASSIGNED)) unassigned++;
+      const rm = removedAs(d);
+
+      if (c.origin === "main") {
+        for (const s of c.sources) {
+          perSource.set(s, (perSource.get(s) || 0) + 1);
+          if (sourceType(config, s) === "register") main.identifiedRegisters++;
+          else main.identifiedDatabases++;
+        }
+        main.identified += c.sources.length;
+        main.duplicatesMerged += c.sources.length - 1;
+        if (rm === "dup") { main.duplicatesTagged++; continue; }
+        if (rm === "auto") { main.automation++; continue; }
+        if (rm === "removed") { main.otherRemoved++; continue; }
+        main.screened++;
+        checkReasons(d.ta, d.taReasons);
+        if (d.ta === "exclude") {
+          main.taExcluded++;
+          const r = d.taReasons[0] || NO_REASON;
+          taReasons.set(r, (taReasons.get(r) || 0) + 1);
+          continue;
+        }
+        if (d.ta === "maybe") { main.taMaybe++; if (d.ft) ftWithoutTA++; continue; }
+        if (d.ta !== "include") { main.taUndecided++; if (d.ft) ftWithoutTA++; continue; }
+        tallyFT(main, d, mainReasons);
+        checkReasons(d.ft, d.ftReasons);
+        if (d.ft === "exclude" && !d.ftReasons.length) ftExcludeNoReason++;
+        if (d.ft === "include") { if (d.study) studies.add(d.study); else reportsWithoutStudy++; }
+      } else {
+        const s = c.sources[0];
+        const t = sourceType(config, s);
+        perSource.set(s, (perSource.get(s) || 0) + 1);
+        other.identified++;
+        other.byType[t in other.byType ? t : "other"]++;
+        if (rm) { other.flagged++; continue; }
+        tallyFT(other, d, otherReasons);
+        checkReasons(d.ft, d.ftReasons);
+        if (d.ft === "exclude" && !d.ftReasons.length) ftExcludeNoReason++;
+        if (d.ft === "include") { if (d.study) studies.add(d.study); else reportsWithoutStudy++; }
+      }
+    }
+
+    main.duplicates = main.duplicatesMerged + main.duplicatesTagged;
+    main.excludedReasons = sortedReasons(mainReasons, config);
+    other.excludedReasons = sortedReasons(otherReasons, config);
+    main.taExcludedReasons = sortedReasons(taReasons, config);
+    for (const [name, n] of perSource) {
+      const t = sourceType(config, name);
+      const reported = config.sources && config.sources[name] && config.sources[name].reported;
+      const entry = { name, type: t, n, reported: Number.isFinite(reported) ? reported : null };
+      if (t === "database") main.databases.push(entry);
+      else if (t === "register") main.registers.push(entry);
+      else other.sources.push(entry);
+      if (entry.reported != null && entry.reported !== n) {
+        warnings.push(`Source "${name}": ${n} records in Zotero but ${entry.reported} reported by the search. The diagram uses the Zotero count.`);
+      }
+    }
+    const byName = (a, b) => a.name.localeCompare(b.name);
+    main.databases.sort(byName);
+    main.registers.sort(byName);
+    other.sources.sort(byName);
+
+    const reports = main.included + other.included;
+    const included = { reports, studies: studies.size + reportsWithoutStudy };
+
+    if (!isRegistered(config)) warnings.push("The protocol (research questions and eligibility criteria) is not registered yet; screening is locked until it is.");
+    if (unassigned) warnings.push(`${unassigned} record(s) have no source (not in any source subcollection / empty "Library Catalog").`);
+    if (main.taUndecided) warnings.push(`${main.taUndecided} record(s) still need a title/abstract decision.`);
+    if (main.taMaybe) warnings.push(`${main.taMaybe} title/abstract "maybe" decision(s) unresolved; they are not counted as sought for retrieval.`);
+    const ftOpen = main.undecided + main.maybe + other.undecided + other.maybe;
+    if (ftOpen) warnings.push(`${ftOpen} report(s) still need a full-text decision (undecided or "maybe").`);
+    if (reasonIssues.missing) warnings.push(`${reasonIssues.missing} include/exclude decision(s) cite no criterion; every decision needs a reason.`);
+    if (reasonIssues.unknown) warnings.push(`${reasonIssues.unknown} decision(s) cite a reason that is not in the protocol (free text, or a removed criterion).`);
+    if (reasonIssues["wrong-kind"]) warnings.push(`${reasonIssues["wrong-kind"]} decision(s) cite the wrong kind of criterion (an exclusion criterion on an include, or the reverse).`);
+    if (ftWithoutTA) warnings.push(`${ftWithoutTA} record(s) have a full-text decision without a title/abstract "include"; ignored.`);
+    if (other.flagged) warnings.push(`${other.flagged} other-methods record(s) are tagged as removed/duplicate and left out of that column.`);
+    if (conflicts) warnings.push(`${conflicts} record(s) carry conflicting PRISMA tags (e.g. two "ta=" values); the last one read wins — clean them up.`);
+
+    const complete = isRegistered(config) && !main.taUndecided && !main.taMaybe && !ftOpen
+      && !ftExcludeNoReason && !reasonIssues.missing && !reasonIssues.unknown && !reasonIssues["wrong-kind"];
+    return { main, other, included, warnings, complete, reasonIssues, totalRecords: records.length };
+  }
+
+  // ---------------------------------------------------------------- exports
+
+  function csvCell(v) {
+    let s = v == null ? "" : String(v);
+    if (/^[=+@\t\r]/.test(s)) s = "'" + s;
+    return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  }
+
+  /** rows: [{ key, title, creators, year, venue, doi, sources, decision, origin }] */
+  function decisionsCSV(rows, config) {
+    const head = ["zotero_key", "title", "authors", "year", "venue", "doi", "sources", "origin",
+      "removed_before_screening", "ta_decision", "ta_reason", "ta_reason_text", "ft_decision", "ft_reason", "ft_reason_text", "study_id"];
+    const labels = (list) => list.map((id) => reasonLabel(config, id)).join("; ");
+    const lines = [head.join(",")];
+    for (const r of rows) {
+      const d = r.decision;
+      lines.push([
+        r.key, r.title, r.creators, r.year, r.venue, r.doi,
+        effectiveSources(r).join("; "), classify(r, config).origin,
+        removedAs(d) || "", d.ta || "", d.taReasons.join(", "), labels(d.taReasons),
+        d.ft || "", d.ftReasons.join(", "), labels(d.ftReasons), d.study || "",
+      ].map(csvCell).join(","));
+    }
+    return lines.join("\r\n") + "\r\n";
+  }
+
+  // ---------------------------------------------------------------- config note
+
+  function escapeHTML(s) {
+    return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+
+  function unescapeHTML(s) {
+    return String(s)
+      .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))
+      .replace(/&#(\d+);/g, (_, n) => String.fromCodePoint(Number(n)))
+      .replace(/&nbsp;/g, " ").replace(/&lt;/g, "<").replace(/&gt;/g, ">")
+      .replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, "&");
+  }
+
+  function defaultConfig({ name, code, collectionKey }) {
+    const now = new Date().toISOString();
+    return {
+      schema: SCHEMA,
+      name: name || "PRISMA review",
+      code: code || slugCode(name),
+      collectionKey: collectionKey || null,
+      includeSubcollections: true,
+      sourceMode: collectionKey ? "subcollection" : "libraryCatalog",
+      singleSource: "",
+      sources: {},
+      protocol: emptyProtocol(),
+      highlight: { include: [], exclude: [] },
+      created: now,
+      modified: now,
+    };
+  }
+
+  function normalizeConfig(c) {
+    if (!c || typeof c !== "object") throw new Error("Invalid review config");
+    if (!isValidCode(c.code)) throw new Error(`Invalid review code: ${c.code}`);
+    const out = defaultConfig({ name: c.name, code: c.code, collectionKey: c.collectionKey });
+    Object.assign(out, c);
+    out.schema = SCHEMA;
+    out.sourceMode = SOURCE_MODES.includes(c.sourceMode) ? c.sourceMode : (c.collectionKey ? "subcollection" : "libraryCatalog");
+    if (out.sourceMode === "subcollection" && !c.collectionKey) out.sourceMode = "libraryCatalog";
+    out.singleSource = cleanValue(c.singleSource);
+    out.includeSubcollections = c.includeSubcollections !== false;
+    out.sources = {};
+    for (const [k, v] of Object.entries(c.sources || {})) {
+      out.sources[k] = {
+        type: v && SOURCE_TYPES.includes(v.type) ? v.type : "database",
+        reported: v && Number.isFinite(v.reported) ? v.reported : null,
+        date: v && typeof v.date === "string" ? v.date.trim() : "",
+        query: v && typeof v.query === "string" ? v.query : "",
+      };
+    }
+    out.protocol = normalizeProtocol(c.protocol);
+    delete out.taReasons; // superseded by protocol criteria (v0.1 free-text reasons are still read from tags)
+    delete out.ftReasons;
+    const hl = c.highlight || {};
+    out.highlight = {
+      include: Array.isArray(hl.include) ? hl.include.map(cleanValue).filter(Boolean) : [],
+      exclude: Array.isArray(hl.exclude) ? hl.exclude.map(cleanValue).filter(Boolean) : [],
+    };
+    return out;
+  }
+
+  function flowSummaryLines(flow) {
+    const m = flow.main;
+    const o = flow.other;
+    const L = [];
+    L.push(`Records identified (databases): ${m.identifiedDatabases}`);
+    if (m.identifiedRegisters) L.push(`Records identified (registers): ${m.identifiedRegisters}`);
+    L.push(`Duplicates removed: ${m.duplicates}`);
+    if (m.automation) L.push(`Marked ineligible by automation tools: ${m.automation}`);
+    if (m.otherRemoved) L.push(`Removed for other reasons: ${m.otherRemoved}`);
+    L.push(`Records screened: ${m.screened}`);
+    L.push(`Records excluded (title/abstract): ${m.taExcluded}`);
+    L.push(`Reports sought for retrieval: ${m.sought}`);
+    L.push(`Reports not retrieved: ${m.notRetrieved}`);
+    L.push(`Reports assessed for eligibility: ${m.assessed}`);
+    L.push(`Reports excluded (full text): ${m.excluded}`);
+    if (o.identified) {
+      L.push(`Other methods — records identified: ${o.identified}, sought: ${o.sought}, not retrieved: ${o.notRetrieved}, assessed: ${o.assessed}, excluded: ${o.excluded}`);
+    }
+    L.push(`Studies included: ${flow.included.studies} (reports: ${flow.included.reports})`);
+    return L;
+  }
+
+  function renderReviewNote(config, flow) {
+    const parts = [];
+    parts.push(`<h1>PRISMA review: ${escapeHTML(config.name)}</h1>`);
+    parts.push(`<p>Review code <b>${escapeHTML(config.code)}</b>. Decisions are stored as tags <code>prisma:${escapeHTML(config.code)}:…</code>. Managed by the PRISMA Review Pipeline plugin.</p>`);
+    const p = config.protocol;
+    if (p) {
+      parts.push(`<h2>Protocol</h2><p>${p.registeredAt
+        ? `Registered ${escapeHTML(p.registeredAt.slice(0, 10))}${p.registry ? ` (${escapeHTML(p.registry)})` : ""}.`
+        : "<b>Draft — not registered.</b>"}</p>`);
+      if (p.objective.trim()) parts.push(`<p><b>Objective.</b> ${escapeHTML(p.objective.trim())}</p>`);
+      const list = (title, xs) => {
+        if (!xs.length) return;
+        parts.push(`<h3>${title}</h3><ul>`);
+        for (const x of xs) parts.push(`<li><b>${escapeHTML(x.id)}</b> ${escapeHTML(x.text)}</li>`);
+        parts.push("</ul>");
+      };
+      list("Research questions", p.rqs);
+      list("Inclusion criteria", p.include);
+      list("Exclusion criteria", p.exclude);
+      if (p.amendments.length) {
+        parts.push("<h3>Amendments</h3><ul>");
+        for (const a of p.amendments) {
+          parts.push(`<li>${escapeHTML(a.at.slice(0, 10))}: ${escapeHTML(a.note)}${a.changes.length ? ` (${escapeHTML(a.changes.join(", "))})` : ""}</li>`);
+        }
+        parts.push("</ul>");
+      }
+    }
+    if (flow) {
+      parts.push(`<h2>Flow summary (${escapeHTML(new Date().toISOString().slice(0, 10))})</h2><ul>`);
+      for (const l of flowSummaryLines(flow)) parts.push(`<li>${escapeHTML(l)}</li>`);
+      parts.push("</ul>");
+      if (flow.main.excludedReasons.length) {
+        parts.push("<h3>Full-text exclusion reasons</h3><ul>");
+        for (const r of flow.main.excludedReasons) parts.push(`<li>${escapeHTML(r.reason)}: ${r.n}</li>`);
+        parts.push("</ul>");
+      }
+    }
+    parts.push("<p><i>Configuration (do not edit the block below):</i></p>");
+    parts.push(`<pre>${escapeHTML(NOTE_MARKER + " " + JSON.stringify(config))}</pre>`);
+    return `<div data-schema-version="9">${parts.join("")}</div>`;
+  }
+
+  /** Extract the config JSON from a review note's HTML; null if absent or unreadable. */
+  function parseReviewNote(html) {
+    const re = /<pre\b[^>]*>([\s\S]*?)<\/pre>/gi;
+    let m;
+    while ((m = re.exec(String(html || "")))) {
+      const text = unescapeHTML(m[1].replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]+>/g, "")).trim();
+      if (!text.startsWith(NOTE_MARKER)) continue;
+      try {
+        return normalizeConfig(JSON.parse(text.slice(NOTE_MARKER.length).trim()));
+      } catch (e) {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  /** Plain-text protocol (Markdown), for the paper's methods section or a registry form. */
+  function protocolMarkdown(config) {
+    const p = config.protocol;
+    const L = [`# ${config.name}: review protocol`, ""];
+    L.push(p.registeredAt ? `Registered: ${p.registeredAt.slice(0, 10)}${p.registry ? ` (${p.registry})` : ""}` : "Status: draft (not registered)", "");
+    if (p.objective.trim()) L.push("## Objective", "", p.objective.trim(), "");
+    const list = (title, xs) => { if (xs.length) L.push(`## ${title}`, "", ...xs.map((x) => `- **${x.id}** ${x.text}`), ""); };
+    list("Research questions", p.rqs);
+    list("Inclusion criteria", p.include);
+    list("Exclusion criteria", p.exclude);
+    if (p.amendments.length) {
+      L.push("## Amendments", "", ...p.amendments.map((a) => `- ${a.at.slice(0, 10)}: ${a.note}${a.changes.length ? ` (${a.changes.join(", ")})` : ""}`), "");
+    }
+    return L.join("\n");
+  }
+
+  return {
+    TAG_ROOT, NOTE_MARKER, SOURCE_TYPES, SOURCE_MODES, MAIN_TYPES, TA_VALUES, FT_VALUES, FLAGS, UNASSIGNED, NO_REASON,
+    DEFAULT_FT_REASONS, PROTOCOL_LISTS,
+    reasonList, reasonValue, criterion, reasonLabel, reasonKind, reasonProblem,
+    emptyProtocol, normalizeProtocol, nextProtocolId, renumberDraft, isRegistered, protocolProblems, protocolDiff, protocolMarkdown,
+    tagPrefix, isValidCode, slugCode, parseDecision, emptyDecision, tagEdits, columnStatus,
+    normDOI, extractPMID, extractDOIFromExtra, normTitle, parseYear,
+    findDuplicateGroups,
+    sourceType, guessSourceType, effectiveSources, classify, removedAs, inTAStage, inFTStage, computeFlow,
+    decisionsCSV, csvCell,
+    escapeHTML, unescapeHTML, defaultConfig, normalizeConfig, renderReviewNote, parseReviewNote, flowSummaryLines,
+  };
+});

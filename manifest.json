@@ -1,0 +1,20 @@
+{
+  "manifest_version": 2,
+  "name": "PRISMA Review Pipeline",
+  "version": "0.2.0",
+  "description": "Run a PRISMA 2020 systematic-review pipeline (identification, deduplication, title/abstract screening, full-text eligibility, flow diagram) on a Zotero library or collection.",
+  "author": "n0t1cs",
+  "homepage_url": "https://github.com/n0t1cs/zotero-prisma",
+  "icons": {
+    "48": "content/icons/prisma.svg",
+    "96": "content/icons/prisma.svg"
+  },
+  "applications": {
+    "zotero": {
+      "id": "zotero-prisma@n0t1cs.github.io",
+      "update_url": "https://raw.githubusercontent.com/n0t1cs/zotero-prisma/main/update.json",
+      "strict_min_version": "9.999",
+      "strict_max_version": "10.0.*"
+    }
+  }
+}
