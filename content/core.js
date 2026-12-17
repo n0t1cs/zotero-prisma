@@ -237,6 +237,124 @@
     return null;
   }
 
+  // ---------------------------------------------------------------- merges (Zotero "Merge")
+
+  /** A merged-away copy as stored in config.merged. */
+  function mergeEntry(key, info, code) {
+    if (info.outside) return { key, outside: true }; // merged in from outside the review: never counted
+    return {
+      key,
+      colls: Array.isArray(info.colls) ? info.colls.filter((x) => typeof x === "string") : [],
+      catalog: typeof info.catalog === "string" ? info.catalog : "",
+      src: Array.isArray(info.src) ? info.src : info.tags ? parseDecision(info.tags, code).src : [],
+      ...(info.unknown ? { unknown: true } : {}),
+    };
+  }
+
+  /** Sources a merged-away copy counts under in the current source mode; null when unknown. */
+  function mergedSources(entry, config) {
+    if (entry.unknown) return null;
+    if (entry.src && entry.src.length) return entry.src;
+    if (config.sourceMode === "single") return [config.singleSource || "Database search"];
+    if (config.sourceMode === "libraryCatalog") return [entry.catalog || UNASSIGNED];
+    return entry.colls && entry.colls.length ? entry.colls : null;
+  }
+
+  /**
+   * One source per original record behind a main-origin record: the record and every counted copy Zotero
+   * merged into it. A copy counts under its own source when known, otherwise under the record's first
+   * source. In subcollection mode the merged record already sits in each copy's subcollection, so a
+   * membership a copy explains is not counted a second time.
+   */
+  function originsOf(rec, config) {
+    const own = classify(rec, config).sources;
+    const merged = rec.mergedFrom || [];
+    if (!merged.length) return own;
+    const picks = [];
+    for (const e of merged) {
+      const s = mergedSources(e, config);
+      if (!s) { picks.push(own[0]); continue; }
+      const m = s.find((x) => MAIN_TYPES.has(sourceType(config, x)));
+      if (m) picks.push(m); // a copy found only by other methods is not a database duplicate
+    }
+    const rest = own.slice();
+    for (const x of picks) {
+      const i = rest.indexOf(x);
+      if (i >= 0 && rest.length > 1) rest.splice(i, 1);
+    }
+    return rest.concat(picks);
+  }
+
+  /**
+   * Keep config.merged (record key -> copies Zotero merged into it) in step with the records' "replaces"
+   * relations, and set rec.mergedFrom and rec.uncountedMerges.
+   * resolved: key -> { inScope, colls, catalog, tags } for merged-away copies still in the Zotero trash.
+   * A copy is counted once it has been seen in the review's scope, or when the user chose to count it.
+   * Copies merged in from outside the review are ignored. Copies already purged from the trash and never
+   * seen are reported as uncounted: the plugin cannot tell where they came from.
+   * Returns true if config.merged changed.
+   */
+  function syncMerged(config, records, resolved) {
+    const old = config.merged || {};
+    const known = new Map();
+    for (const list of Object.values(old)) for (const e of list) known.set(e.key, e);
+    const next = {};
+    const listed = new Set();
+    const recKeys = new Set(records.map((r) => r.key));
+    for (const rec of records) {
+      const all = [];
+      const uncounted = [];
+      for (const k of rec.replaces || []) {
+        if (recKeys.has(k)) continue; // the copy is back in the review (merge undone): it counts as itself
+        const r = resolved && resolved[k];
+        if (known.has(k)) all.push(known.get(k));
+        else if (r) all.push(mergeEntry(k, r.inScope ? r : { outside: true }, config.code));
+        else uncounted.push(k);
+      }
+      rec.mergedFrom = all.filter((e) => !e.outside);
+      rec.uncountedMerges = uncounted;
+      if (all.length) next[rec.key] = all;
+      for (const e of all) listed.add(e.key);
+    }
+    // keep what was seen for records not loaded now (e.g. moved out of the collection for a while)
+    for (const [k, list] of Object.entries(old)) {
+      if (recKeys.has(k)) continue;
+      const left = list.filter((e) => !listed.has(e.key));
+      if (left.length) next[k] = left;
+    }
+    const changed = JSON.stringify(next) !== JSON.stringify(old);
+    config.merged = next;
+    return changed;
+  }
+
+  /** Before merging others into keep: note the copies, with their sources, so they stay counted. */
+  function recordMerge(config, keep, others) {
+    const m = config.merged || (config.merged = {});
+    const list = (m[keep.key] || []).slice();
+    const add = (e) => { if (!list.some((x) => x.key === e.key)) list.push(e); };
+    for (const o of others) {
+      add(mergeEntry(o.key, { colls: o.memberships || [], catalog: o.catalog || "", src: o.decision.src.slice() }, config.code));
+      for (const e of m[o.key] || []) add(e); // copies merged into it earlier
+    }
+    m[keep.key] = list;
+  }
+
+  /** Count merges whose copies were purged before the plugin saw them. Returns how many were added. */
+  function countUncountedMerges(config, records) {
+    const m = config.merged || (config.merged = {});
+    let n = 0;
+    for (const rec of records) {
+      if (!(rec.uncountedMerges || []).length) continue;
+      const list = (m[rec.key] || []).slice();
+      for (const k of rec.uncountedMerges) {
+        list.push(mergeEntry(k, { unknown: true }, config.code));
+        n++;
+      }
+      m[rec.key] = list;
+    }
+    return n;
+  }
+
   // ---------------------------------------------------------------- labels
 
   /** A label name as stored: single spaces, trimmed, at most 80 characters. */
@@ -593,6 +711,11 @@
       return m;
     };
 
+    // sets from Zotero's own duplicate detection (the "Duplicate Items" engine), restricted to these records
+    for (const set of (opts && opts.zoteroSets) || []) {
+      const ids = set.filter((id) => byId.has(id));
+      for (let i = 1; i < ids.length; i++) union(ids[0], ids[i], "Zotero", true);
+    }
     for (const list of bucket((r) => r.doi).values()) {
       for (let i = 1; i < list.length; i++) union(list[0].id, list[i].id, "DOI", true);
     }
@@ -620,8 +743,11 @@
       groups.get(root).push(r.id);
     }
     const out = [];
+    const notDup = ((opts && opts.notDuplicates) || []).map((keys) => new Set(keys));
     for (const [root, ids] of groups) {
       if (ids.length < 2) continue;
+      // marked "not duplicates": every member was in one such set
+      if (notDup.some((set) => ids.every((id) => set.has(byId.get(id).key)))) continue;
       const sorted = ids.map((id) => byId.get(id)).sort(keeperOrder);
       out.push({ ids: sorted.map((r) => r.id), keepId: sorted[0].id, reasons: [...reasons.get(root)] });
     }
@@ -763,7 +889,7 @@
     const main = {
       identified: 0, identifiedDatabases: 0, identifiedRegisters: 0,
       databases: [], registers: [],
-      duplicates: 0, duplicatesMerged: 0, duplicatesTagged: 0, automation: 0, otherRemoved: 0,
+      duplicates: 0, duplicatesMerged: 0, duplicatesTagged: 0, mergedCopies: 0, uncountedMerges: 0, automation: 0, otherRemoved: 0,
       screened: 0, taExcluded: 0, taMaybe: 0, taUndecided: 0,
       ...emptyFT(),
     };
@@ -783,6 +909,7 @@
     let ftExcludeNoReason = 0;
     let unassigned = 0;
     let ftWithoutTA = 0;
+    let dupOnMerged = 0;
 
     for (const rec of records) {
       const d = rec.decision;
@@ -792,13 +919,17 @@
       const rm = removedAs(d);
 
       if (c.origin === "main") {
-        for (const s of c.sources) {
+        const origins = originsOf(rec, config);
+        for (const s of origins) {
           perSource.set(s, (perSource.get(s) || 0) + 1);
           if (sourceType(config, s) === "register") main.identifiedRegisters++;
           else main.identifiedDatabases++;
         }
-        main.identified += c.sources.length;
-        main.duplicatesMerged += c.sources.length - 1;
+        main.identified += origins.length;
+        main.duplicatesMerged += origins.length - 1;
+        main.mergedCopies += (rec.mergedFrom || []).length;
+        main.uncountedMerges += (rec.uncountedMerges || []).length;
+        if (d.dup && (rec.replaces || []).length) dupOnMerged++;
         if (rm === "dup") { main.duplicatesTagged++; continue; }
         if (rm === "auto") { main.automation++; continue; }
         if (rm === "removed") { main.otherRemoved++; continue; }
@@ -854,6 +985,8 @@
     const included = { reports, studies: studies.size + reportsWithoutStudy };
 
     if (!isRegistered(config)) warnings.push("The protocol (research questions and eligibility criteria) is not registered yet; screening is locked until it is.");
+    if (main.uncountedMerges) warnings.push(`${main.uncountedMerges} merge(s) done in Zotero are not counted as duplicates: the merged-away copies are no longer in the trash, so the plugin cannot tell whether they came from this review's searches. Count them on the Deduplication step if they did.`);
+    if (dupOnMerged) warnings.push(`${dupOnMerged} merged record(s) still carry the duplicate tag of a merged-away copy, so they are left out of screening. Clear it on the Deduplication step.`);
     if (unassigned) warnings.push(`${unassigned} record(s) have no source (not in any source subcollection / empty "Library Catalog").`);
     if (main.taUndecided) warnings.push(`${main.taUndecided} record(s) still need a title/abstract decision.`);
     if (main.taMaybe) warnings.push(`${main.taMaybe} title/abstract "maybe" decision(s) unresolved; they are not counted as sought for retrieval.`);
@@ -927,6 +1060,8 @@
       protocol: defaultProtocol(),
       highlight: { include: [], exclude: [] },
       labels: [],
+      merged: {},
+      notDuplicates: [],
       created: now,
       modified: now,
     };
@@ -960,6 +1095,17 @@
       exclude: Array.isArray(hl.exclude) ? hl.exclude.map(cleanValue).filter(Boolean) : [],
     };
     out.labels = normalizeLabels(c.labels);
+    out.merged = {};
+    if (c.merged && typeof c.merged === "object") {
+      for (const [k, list] of Object.entries(c.merged)) {
+        if (!Array.isArray(list)) continue;
+        const entries = list.filter((e) => e && typeof e.key === "string").map((e) => mergeEntry(e.key, e, out.code));
+        if (entries.length) out.merged[k] = entries;
+      }
+    }
+    out.notDuplicates = Array.isArray(c.notDuplicates)
+      ? c.notDuplicates.filter((x) => Array.isArray(x) && x.length > 1).map((x) => x.map(String))
+      : [];
     return out;
   }
 
@@ -1078,6 +1224,7 @@
     normDOI, extractPMID, extractDOIFromExtra, normTitle, parseYear,
     findDuplicateGroups,
     cleanLabel, normalizeLabels, syncLabels, isIncludedReport, labelSummary,
+    mergedSources, originsOf, syncMerged, recordMerge, countUncountedMerges,
     sourceType, guessSourceType, effectiveSources, syncSources, classify, removedAs, inTAStage, inFTStage, computeFlow,
     decisionsCSV, csvCell,
     escapeHTML, unescapeHTML, defaultConfig, normalizeConfig, renderReviewNote, parseReviewNote, flowSummaryLines,

@@ -426,3 +426,91 @@ test("labels: tags, edits, sync, summary, CSV", () => {
   assert.ok(csv[0].endsWith(",research_questions,labels"));
   assert.ok(csv[1].endsWith(",RQ1,Datasets"), csv[1]);
 });
+
+test("merges: Zotero-merged copies stay counted as duplicates", () => {
+  const base = { code: "sr", name: "x", protocol: { rqs: [{ id: "RQ1", text: "q" }], include: [{ id: "IC1", text: "a" }], exclude: [{ id: "EC1", text: "b" }], registeredAt: "2026-12-17T00:00:00Z" } };
+  const withRepl = (r, keys, extra = {}) => Object.assign(r, { replaces: keys }, extra);
+
+  // single source ("whole collection is one search"): A replaced X (seen in the trash, in scope),
+  // Y (already purged: uncounted) and Z (merged in from outside the review: ignored)
+  const single = C.normalizeConfig({ ...base, sourceMode: "single", singleSource: "Scopus", collectionKey: "ROOT" });
+  const recs = [withRepl(rec(1, ["Scopus"], [P("sr", "ta=include")]), ["X", "Y", "Z"]), rec(2, ["Scopus"], [])];
+  const resolved = { X: { inScope: true, colls: [], catalog: "Scopus", tags: [] }, Z: { inScope: false } };
+  assert.equal(C.syncMerged(single, recs, resolved), true);
+  assert.deepEqual(single.merged, { K1: [{ key: "X", colls: [], catalog: "Scopus", src: [] }, { key: "Z", outside: true }] });
+  assert.deepEqual(recs[0].uncountedMerges, ["Y"]);
+  let f = C.computeFlow(recs, single);
+  assert.equal(f.main.identified, 3, "A, X and B");
+  assert.equal(f.main.duplicates, 1);
+  assert.equal(f.main.mergedCopies, 1);
+  assert.equal(f.main.uncountedMerges, 1);
+  assert.ok(f.warnings.some((w) => /1 merge\(s\) done in Zotero are not counted/.test(w)), f.warnings);
+
+  // the trash is emptied: X stays counted from the saved list; the user counts Y too
+  const again = [withRepl(rec(1, ["Scopus"], [P("sr", "ta=include")]), ["X", "Y", "Z"]), rec(2, ["Scopus"], [])];
+  assert.equal(C.syncMerged(single, again, {}), false);
+  assert.equal(C.countUncountedMerges(single, again), 1);
+  C.syncMerged(single, again, {});
+  f = C.computeFlow(again, single);
+  assert.equal(f.main.identified, 4);
+  assert.equal(f.main.duplicates, 2);
+  assert.equal(f.main.databases[0].n, 4, "all under Scopus");
+
+  // subcollections: a cross-database merge is counted once, a same-database merge adds a record
+  const sub = C.normalizeConfig({ ...base, sourceMode: "subcollection", collectionKey: "ROOT",
+    sources: { PubMed: { type: "database" }, Scopus: { type: "database" } } });
+  const a = withRepl(rec(10, ["PubMed", "Scopus"], []), ["B"]); // B came from Scopus
+  const c = withRepl(rec(11, ["PubMed"], []), ["D"]); // D came from PubMed too
+  const e = withRepl(rec(12, ["PubMed", "Scopus"], []), ["F", "G"]); // F Scopus, G PubMed
+  C.syncMerged(sub, [a, c, e], {
+    B: { inScope: true, colls: ["Scopus"] }, D: { inScope: true, colls: ["PubMed"] },
+    F: { inScope: true, colls: ["Scopus"] }, G: { inScope: true, colls: ["PubMed"] },
+  });
+  assert.deepEqual(C.originsOf(a, sub), ["PubMed", "Scopus"]);
+  assert.deepEqual(C.originsOf(c, sub), ["PubMed", "PubMed"]);
+  assert.deepEqual(C.originsOf(e, sub).sort(), ["PubMed", "PubMed", "Scopus"]);
+  f = C.computeFlow([a, c, e], sub);
+  assert.equal(f.main.identified, 7);
+  assert.equal(f.main.duplicates, 4);
+  // e's own database is unknowable after the merge (both of its subcollections are explained by a
+  // copy); totals are exact, the split between databases for such a record is a best guess
+  assert.deepEqual(f.main.databases.map((x) => [x.name, x.n]), [["PubMed", 5], ["Scopus", 2]]);
+
+  // merging from the plugin notes the copies first, including ones merged into them before
+  const cfg = C.normalizeConfig({ ...base, sourceMode: "libraryCatalog", merged: { K21: [{ key: "OLD", catalog: "Embase" }] } });
+  const keep = Object.assign(rec(20, ["PubMed"], []), { memberships: [], catalog: "PubMed" });
+  const other = Object.assign(rec(21, ["Scopus"], [P("sr", "dup")]), { memberships: [], catalog: "Scopus" });
+  C.recordMerge(cfg, keep, [other]);
+  assert.deepEqual(cfg.merged.K20, [
+    { key: "K21", colls: [], catalog: "Scopus", src: [] },
+    { key: "OLD", colls: [], catalog: "Embase", src: [] },
+  ]);
+  const merged = withRepl(rec(20, ["PubMed"], [P("sr", "dup")]), ["K21", "OLD"]);
+  C.syncMerged(cfg, [merged], {});
+  assert.deepEqual(Object.keys(cfg.merged), ["K20"], "the merged-away record's own list is folded into the kept one");
+  assert.deepEqual(C.originsOf(merged, cfg), ["PubMed", "Scopus", "Embase"]);
+  f = C.computeFlow([merged], cfg);
+  assert.ok(f.warnings.some((w) => /still carry the duplicate tag/.test(w)), "a merged record that inherited a dup tag is flagged");
+
+  // a merge undone in Zotero: the copy is back as its own record and is not counted twice
+  const back = [withRepl(rec(1, ["Scopus"], []), ["X"]), Object.assign(rec(99, ["Scopus"], []), { key: "X" })];
+  C.syncMerged(single, back, {});
+  assert.deepEqual(back[0].mergedFrom, []);
+  assert.equal(C.computeFlow(back, single).main.identified, 2);
+
+  // the saved list survives the note round-trip
+  assert.deepEqual(C.normalizeConfig(JSON.parse(JSON.stringify(cfg))).merged, cfg.merged);
+});
+
+test("dedup: Zotero's sets join the plugin's matching; 'not duplicates' is remembered", () => {
+  const r = [
+    Object.assign(rec(1, ["S"], []), { title: "Single photon lidar for robots", year: 2020 }),
+    Object.assign(rec(2, ["S"], []), { title: "Single-photon LiDAR for robots", year: 2021 }),
+    Object.assign(rec(3, ["S"], []), { title: "Completely different wording here", year: 2020, doi: "10.1/x" }),
+    Object.assign(rec(4, ["S"], []), { title: "Something else entirely in this title", year: 2020, doi: "10.1/x" }),
+  ];
+  let g = C.findDuplicateGroups(r, { zoteroSets: [[1, 2], [7, 8]] });
+  assert.deepEqual(g.map((x) => [x.ids.slice().sort(), x.reasons]), [[[1, 2], ["Zotero", "title+year"]], [[3, 4], ["DOI"]]]);
+  g = C.findDuplicateGroups(r, { zoteroSets: [[1, 2]], notDuplicates: [["K1", "K2", "K9"]] });
+  assert.deepEqual(g.map((x) => x.ids.slice().sort()), [[3, 4]], "a group whose members were all marked not duplicates is hidden");
+});

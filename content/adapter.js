@@ -35,6 +35,26 @@
     }
 
     /** Returns Map(itemID -> { item, memberships:Set<sourceName> }) of regular, non-trashed items. */
+    /**
+     * Collections that make up the review, mapped to the source they stand for: the review collection itself
+     * -> null, a collection under a source subcollection -> that subcollection's name. null when the review
+     * covers the whole library.
+     */
+    function scopeCollections(config, libraryID) {
+      if (!config.collectionKey) return null;
+      const map = new Map();
+      const rootColl = getCollection(libraryID, config.collectionKey);
+      map.set(rootColl.id, null);
+      const walk = (coll, srcName) => {
+        map.set(coll.id, srcName);
+        for (const child of coll.getChildCollections(false, false)) walk(child, srcName);
+      };
+      if (config.sourceMode === "subcollection" || config.includeSubcollections) {
+        for (const child of rootColl.getChildCollections(false, false)) walk(child, child.name);
+      }
+      return map;
+    }
+
     async function collectScope(config, libraryID) {
       const out = new Map();
       const add = (item, src) => {
@@ -108,6 +128,11 @@
           || field(item, "university") || field(item, "repository");
         const creators = formatCreators(item);
         const att = attachmentInfo(item);
+        const replaces = [];
+        for (const uri of item.getRelationsByPredicate(Zotero.Relations.replacedItemPredicate)) {
+          const o = Zotero.URI.getURIItemLibraryKey(uri);
+          if (o && o.libraryID === item.libraryID) replaces.push(o.key);
+        }
         const sources = config.sourceMode === "subcollection"
           ? [...memberships].sort()
           : config.sourceMode === "single"
@@ -127,6 +152,10 @@
           itemType: Zotero.ItemTypes.getLocalizedString(item.itemTypeID),
           dateAdded: item.dateAdded,
           sources,
+          memberships: [...memberships].sort(),
+          catalog: catalog.trim(),
+          replaces,
+          itemTypeID: item.itemTypeID,
           tags,
           decision: Core.parseDecision(tags, config.code),
           pdf: att.pdf,
@@ -136,6 +165,75 @@
         });
       }
       return records;
+    }
+
+    /**
+     * Look up merged-away copies (by key) that are still in the Zotero trash: whether they belonged to the
+     * review, under which source subcollections, their Library Catalog and tags. Purged ones are left out.
+     */
+    async function resolveMerged(config, libraryID, keys) {
+      const scope = scopeCollections(config, libraryID);
+      const out = {};
+      for (const key of keys) {
+        const item = await Zotero.Items.getByLibraryAndKeyAsync(libraryID, key);
+        if (!item) continue;
+        const colls = item.getCollections();
+        const inScope = scope ? colls.some((id) => scope.has(id)) : true;
+        const names = scope ? [...new Set(colls.map((id) => scope.get(id)).filter(Boolean))].sort() : [];
+        out[key] = { inScope, colls: names, catalog: field(item, "libraryCatalog").trim(), tags: item.getTags().map((t) => t.tag) };
+      }
+      return out;
+    }
+
+    /**
+     * Duplicate sets among the given items, from Zotero's own detection (the engine behind "Duplicate
+     * Items": DOI, ISBN, or normalised title with years within one and a shared author).
+     */
+    async function zoteroDuplicateSets(libraryID, ids) {
+      const dups = new Zotero.Duplicates(libraryID);
+      const search = await dups.getSearchObject();
+      // getSearchObject() leaves a temporary table for the items view; drop it
+      try {
+        const cond = Object.values(search.getConditions()).find((c) => c.condition === "tempTable");
+        if (cond && /^tmpDuplicates_\w+$/.test(cond.value)) await Zotero.DB.queryAsync(`DROP TABLE IF EXISTS ${cond.value}`);
+      } catch (e) {
+        Zotero.debug(`PRISMA: could not drop duplicates temp table: ${e}`);
+      }
+      const want = new Set(ids);
+      const seen = new Set();
+      const sets = [];
+      for (const id of ids) {
+        if (seen.has(id)) continue;
+        const set = dups.getSetItemsByItemID(id).filter((x) => want.has(x));
+        for (const x of set) seen.add(x);
+        if (set.length > 1) sets.push(set);
+      }
+      return sets;
+    }
+
+    /**
+     * Merge items with Zotero's own merge (as in Duplicate Items -> Merge): notes, attachments, tags,
+     * collections and relations move to the kept item, the others go to the trash (undoable). The review's
+     * own "dup" tag is removed first, so the kept item cannot inherit it.
+     */
+    async function mergeRecords(code, keepId, otherIds) {
+      const keep = await Zotero.Items.getAsync(keepId);
+      const others = (await Zotero.Items.getAsync(otherIds)).filter(Boolean);
+      if (!keep || !others.length) throw new Error("Nothing to merge.");
+      if (!getLibrary(keep.libraryID).editable) throw new Error("This library is read-only.");
+      if (others.some((o) => o.itemTypeID !== keep.itemTypeID)) {
+        throw new Error("Zotero merges only items of the same type. Change the item type in Zotero first, or tag the copy as a duplicate.");
+      }
+      await applyFields([keepId, ...others.map((o) => o.id)], code, { dup: false });
+      await Zotero.Items.merge(keep, others);
+    }
+
+    /** Show and select the library's "Duplicate Items" view in the main window. */
+    function openZoteroDuplicates(win, libraryID) {
+      const zp = win && win.ZoteroPane;
+      if (!zp) return false;
+      zp.setVirtual(libraryID, "duplicates", true, true);
+      return true;
     }
 
     function refreshRecord(rec, config) {
@@ -257,6 +355,7 @@
     return {
       getLibrary, getCollection, scopeLabel, collectScope, loadRecords, refreshRecord,
       applyFields, clearAll, findReviews, findReview, saveReview, ancestry, bestAttachment,
+      resolveMerged, zoteroDuplicateSets, mergeRecords, openZoteroDuplicates,
     };
   };
 })(typeof globalThis !== "undefined" ? globalThis : this);

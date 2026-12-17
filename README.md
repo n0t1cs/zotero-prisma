@@ -7,7 +7,7 @@ Runs a PRISMA 2020 systematic-review pipeline on a Zotero **collection** or a wh
 
 registered protocol (research questions, inclusion/exclusion criteria) → identification (counts per source) → deduplication → title/abstract screening → full-text retrieval and eligibility → PRISMA 2020 flow diagram (SVG/PNG) and exports. Every include and exclude cites the protocol criteria.
 
-Tested against Zotero 10.0.11: 20 unit tests, a 55-check integration test that runs inside a real, headless Zotero, and an update-without-restart test.
+Tested against Zotero 10.0.11: 22 unit tests, a 69-check integration test that runs inside a real, headless Zotero, and an update-without-restart test.
 
 ![Title/abstract screening: filters, record list, and the record with the criteria it cites](docs/screenshots/3-ta-screening.png)
 
@@ -15,7 +15,7 @@ Tested against Zotero 10.0.11: 20 unit tests, a 55-check integration test that r
 |---|---|
 | ![Protocol step with research questions and criteria](docs/screenshots/1-protocol.png) | ![Include picker: tick the inclusion criteria the record meets](docs/screenshots/2-ta-include-reasons.png) |
 | ![PRISMA 2020 flow diagram and exports](docs/screenshots/5-report.png) | ![Sources step with a dropdown open](docs/screenshots/4-dropdown.png) |
-| ![Full text filtered by a label; the record shows which research questions it answers and its labels](docs/screenshots/6-labels.png) | |
+| ![Full text filtered by a label; the record shows which research questions it answers and its labels](docs/screenshots/6-labels.png) | ![Deduplication: groups found by Zotero's duplicate detection, ready to merge](docs/screenshots/7-dedup.png) |
 
 <sub>Screenshots use fictional demo records.</sub>
 
@@ -46,7 +46,7 @@ Each direct subcollection is one **source**, and its name is the source name. De
 |---|---|
 | 1 · Protocol | Objective, research questions (RQ1…), inclusion criteria (IC1…), exclusion criteria (EC1…), optional external registry ID. **Register protocol** stamps the date and unlocks screening. After that, changes go through **Amend protocol…**: a required reason, a dated entry and a list of changed IDs. Criteria cited by decisions can be reworded but not removed |
 | 2 · Sources | How sources are attributed; per source: type (database / register / website / organisation / citation / other), "reported by search" count, search date, search string |
-| 3 · Deduplication | *Find duplicates* → review groups → *Tag N duplicates* |
+| 3 · Deduplication | *Find duplicates* (Zotero's own detection plus same DOI/PMID) → pick the record to keep → *Merge* (Zotero's own merge). Or merge in Zotero's *Duplicate Items* and reload: merges count either way. *Not duplicates* hides a false match for good |
 | 4 · Title/abstract | Locked until the protocol is registered. Three panes: filters (decision, criterion, source, keywords) · list · record. `I` / `E` (or `R`) open the criteria picker; `1–9` tick criteria, `Enter` confirms. `M` maybe, `U` undecided, `J`/`K` next/previous, `Ctrl+Z` undo |
 | 5 · Full text | Same, plus not retrieved (`N`), `O` opens the PDF in a separate reader window, *Find available PDFs*, and a *Study ID* that links several reports to one study |
 | Both screening steps | **Answers**: tick the research questions a record answers. **Labels**: tick topic labels, or type a new one (`L`, then `Enter`). The sidebar filters by research question, by "none marked yet" and by label |
@@ -77,8 +77,9 @@ Editing tags by hand is supported, and the open review window picks the change u
 
 ## Counting rules (these drive the diagram)
 
-- **Records identified** = record–source memberships. An item in both `PubMed/` and `Scopus/` counts as 2 identified and 1 duplicate removed. Zotero's *Merge items* leaves exactly that state, so merging in Zotero keeps the counts correct.
-- **Duplicates removed** = merged memberships plus items tagged `dup`. Precedence for "removed before screening": `dup` > `auto` > `removed`.
+- **Records identified** = every original record: each item, plus each copy merged into it with Zotero's *Merge*. An item in both `PubMed/` and `Scopus/` counts as 2 identified and 1 duplicate removed.
+- **Duplicates removed** = merged-away copies (and extra source memberships) plus items tagged `dup`. Precedence for "removed before screening": `dup` > `auto` > `removed`.
+- **Merges are counted from Zotero's own record of them.** A merge leaves a `dc:replaces` link on the kept item. The plugin looks up each merged-away copy in the Zotero trash, checks that it belonged to the review, notes its source, and saves that in the review note, so it stays counted after the trash is emptied. A copy merged in from outside the review is ignored. A copy purged before the plugin saw it is listed as "not counted" on the Deduplication step, with a button to count it. After a merge, the kept record's own source can be ambiguous (for example, it sits in `PubMed/` and `Scopus/` and the copies came from both); the total is exact, the split between databases is a best guess.
 - **Records screened** = identified − removed before screening.
 - **Exclusion reasons in the diagram** = the *primary* (first) criterion of each excluded report, as PRISMA expects one reason per report.
 - **Reports sought** = title/abstract `include`. A `maybe` is **not** counted as sought; it is listed as an open item until you resolve it.
@@ -90,7 +91,7 @@ Editing tags by hand is supported, and the open review window picks the change u
 
 - **Single reviewer.** There is no dual independent screening, conflict resolution or Cohen's κ. Two reviewers can share a group library, but they write the same tags.
 - **No "previous studies" column**: the template for updated reviews is not supported.
-- **Deduplication is deterministic** (DOI / PMID / normalised title + year ±1), not fuzzy. Typos in titles are missed. Records with different DOIs are never merged on title alone (preprint vs. published version).
+- **Deduplication uses Zotero's own detection** (DOI, ISBN, or a normalised title with years within one and a shared author) plus the same DOI or PMID. A title with a typo in a word is still missed. Records with different DOIs are never grouped on title alone (preprint vs. published version). Zotero cannot merge items of different types (a book and an article); those can only be tagged as duplicates.
 - The screening list is not virtualised. It renders 500 rows at a time with "Show more". This was not benchmarked on libraries with more than 10k records.
 - English UI only. The Fluent file is used only for menu labels; window strings are hard-coded.
 - No native `<select>`/date popups: in Zotero's non-browser windows they open without a themed surface, so every dropdown, menu and dialog in the review window is drawn by `content/ui.js`.

@@ -271,6 +271,11 @@ async function reload(render = true) {
   S.scopeCollectionIDs = scopeCollectionIDs();
   if (syncSources()) scheduleSave();
   if (Core.syncLabels(S.config, S.records)) scheduleSave();
+  // merges done in Zotero: note the merged-away copies while they are still in the trash
+  const known = new Set(Object.values(S.config.merged || {}).flat().map((e) => e.key));
+  const unseen = [...new Set(S.records.flatMap((r) => r.replaces))].filter((k) => !known.has(k));
+  const resolved = unseen.length ? await A.resolveMerged(S.config, S.libraryID, unseen) : {};
+  if (Core.syncMerged(S.config, S.records, resolved)) scheduleSave();
   for (const st of ["ta", "ft"]) {
     S.view[st].order = [];
     S.view[st].picker = null;
@@ -1161,101 +1166,222 @@ function renderSources(main) {
 function renderDedup(main) {
   const page = h("div", { class: "page" });
   main.append(page);
-  const candidates = S.records.filter((r) => Core.classify(r, S.config).origin === "main" && !Core.removedAs(r.decision));
+  const c = S.config;
+  const m = S.flow.main;
   const tagged = S.records.filter((r) => r.decision.dup);
+  const dupOnMerged = tagged.filter((r) => r.replaces.length);
+  const uncounted = S.records.reduce((n, r) => n + (r.uncountedMerges || []).length, 0);
 
-  const scan = () => {
-    const t0 = Date.now();
-    S.dedup.groups = Core.findDuplicateGroups(candidates);
-    S.dedup.keep = new Map(S.dedup.groups.map((g, i) => [i, g.keepId]));
-    S.dedup.skip = new Set();
-    S.dedup.limit = 150;
-    setStatus(`Duplicate scan: ${plural(S.dedup.groups.length, "group")} in ${Date.now() - t0} ms`);
-    renderTab();
-  };
   page.append(h("div", { class: "page-head" },
     h("div", null,
       h("h2", null, "Deduplication"),
       h("p", { class: "lead" },
-        `Scans ${plural(candidates.length, "record")} from databases and registers. Matches on the same DOI, the same PMID, or the same normalised title with a year within ±1. Records with different DOIs are never grouped on title alone. Duplicates get the tag `,
-        h("code", null, `${Core.tagPrefix(S.config.code)}dup`), "; nothing is deleted.")),
-    btn("Find duplicates", scan, "primary", { icon: "search" })));
+        "Finds duplicates with Zotero’s own duplicate detection (the engine behind “Duplicate Items”) plus the same DOI or PMID, then merges them with Zotero’s own Merge. Merge here or in Zotero: either way every merged-away copy is counted under “Duplicate records removed” in the PRISMA diagram.")),
+    h("div", { class: "row" },
+      btn("Open Zotero’s Duplicate Items", openZoteroDuplicates, null, { icon: "zotero" }),
+      btn("Find duplicates", scanDuplicates, "primary", { icon: "search", busy: true }))));
   page.append(guidanceStrip("dedup"));
-  page.append(callout("info", "info", "Prefer Zotero’s own merge?",
-    "Zotero’s “Duplicate Items” view with “Merge” works too: with subcollection sources the merged item keeps every source membership, so the duplicate counts stay correct."));
+
+  const stat = (label, value, sub, cls) => h("div", { class: `stat${cls ? ` ${cls}` : ""}` },
+    h("div", { class: "stat-label" }, label), h("div", { class: "stat-value" }, String(value)), h("div", { class: "stat-sub" }, sub));
+  page.append(h("div", { class: "stats four" },
+    stat("Duplicates removed", m.duplicates, "in the PRISMA diagram", "maybe"),
+    stat("Merged copies", m.mergedCopies, "merged here or in Zotero"),
+    stat("Tagged duplicates", m.duplicatesTagged, "kept as separate items"),
+    stat("Records left", m.screened, "go to title/abstract screening")));
+
+  if (uncounted) {
+    page.append(callout("warn", "warn", `${plural(uncounted, "merge")} not counted`,
+      "These records were merged in Zotero, but the merged-away copies are no longer in the trash, so the plugin cannot tell whether they came from this review’s searches. Count them if they did.",
+      [btn("Count them as duplicates", async () => {
+        const n = Core.countUncountedMerges(c, S.records);
+        Core.syncMerged(c, S.records, {});
+        recompute();
+        await saveNow();
+        renderTab();
+        toast(`${plural(n, "merged copy", "merged copies")} counted as duplicates.`);
+      }, null, { disabled: !S.editable })]));
+  }
+  if (dupOnMerged.length) {
+    page.append(callout("warn", "warn", `${plural(dupOnMerged.length, "merged record")} still carry the duplicate tag`,
+      "They were tagged as duplicates and then merged in Zotero, so the kept item inherited the tag and is left out of screening. Clear the tag to screen them.",
+      [btn("Clear the tag", async () => { if (await decide(dupOnMerged.map((r) => r.id), { dup: false })) renderTab(); }, null, { disabled: !S.editable })]));
+  }
 
   const groups = S.dedup.groups;
   if (groups) {
-    const toTag = () => {
-      const ids = [];
-      groups.forEach((g, i) => {
-        if (S.dedup.skip.has(i)) return;
-        const keep = S.dedup.keep.get(i);
-        for (const id of g.ids) if (id !== keep) ids.push(id);
-      });
-      return ids;
-    };
-    const n = toTag().length;
-    const apply = btn(`Tag ${plural(n, "duplicate")}`, async () => {
-      const ids = toTag();
-      if (await decide(ids, { dup: true })) {
-        toast(`Tagged ${plural(ids.length, "duplicate")}.`);
-        S.dedup.groups = null;
-        renderTab();
-      }
-    }, "primary", { disabled: !n || !S.editable, busy: true });
+    const chosen = () => groups.filter((g, i) => !S.dedup.skip.has(i) && mergeable(g));
+    const n = chosen().length;
+    const mergeAll = btn(`Merge ${plural(n, "group")}`, () => mergeGroups(chosen()), "primary", { disabled: !n || !S.editable, busy: true, icon: "layers" });
     const list = h("div");
     groups.slice(0, S.dedup.limit).forEach((g, i) => list.append(dedupGroup(g, i)));
     if (groups.length > S.dedup.limit) {
       list.append(h("div", { class: "row" }, btn(`Show more (${groups.length - S.dedup.limit} hidden)`, () => { S.dedup.limit += 150; renderTab(); })));
     }
+    const hidden = c.notDuplicates.length
+      ? h("p", { class: "hint" }, `${plural(c.notDuplicates.length, "set")} marked “not duplicates” ${c.notDuplicates.length === 1 ? "is" : "are"} hidden. `,
+        h("a", { href: "#", onclick: (e) => { e.preventDefault(); c.notDuplicates = []; scheduleSave(); scanDuplicates(); } }, "Show them again"))
+      : null;
     page.append(card(groups.length ? `${plural(groups.length, "group")} found` : "No duplicates found", "layers",
       groups.length
-        ? [h("p", { class: "hint" }, "Pick the record to keep in each group. The default is the most complete one: DOI, abstract, attached file, then the earliest added. Untick a group that is not a real duplicate."), list]
-        : h("p", { class: "muted" }, "Nothing to tag."),
-      { right: groups.length ? h("div", { class: "row" }, btn("All", () => { S.dedup.skip.clear(); renderTab(); }, "sm"), btn("None", () => { groups.forEach((g, i) => S.dedup.skip.add(i)); renderTab(); }, "sm"), apply) : null }));
+        ? [h("p", { class: "hint" }, "Pick the record to keep in each group: Zotero moves the others’ notes, attachments, tags and collections onto it and puts them in the trash. The default is the most complete record (DOI, abstract, file, then the earliest added). Untick a group to leave it, or mark it “not duplicates” so it stops coming back."), list, hidden]
+        : [h("p", { class: "muted" }, "Nothing to merge."), hidden],
+      { right: groups.length ? h("div", { class: "row" }, btn("All", () => { S.dedup.skip.clear(); renderTab(); }, "sm"), btn("None", () => { groups.forEach((g, i) => S.dedup.skip.add(i)); renderTab(); }, "sm"), mergeAll) : null }));
   }
 
-  const untagAll = btn("Un-tag all", async () => {
-    const ok = await modal({ title: "Remove all duplicate tags?", body: h("p", null, `${plural(tagged.length, "record")} will go back into title/abstract screening.`), confirmLabel: "Un-tag all", danger: true });
-    if (ok && (await decide(tagged.map((r) => r.id), { dup: false }))) renderTab();
-  }, "sm", { disabled: !tagged.length || !S.editable });
-  const tbody = h("tbody");
-  for (const r of tagged.slice(0, 500)) {
-    tbody.append(h("tr", null,
-      h("td", null, h("div", null, r.title || "(untitled)"), h("div", { class: "hint" }, [r.creators, r.year, Core.effectiveSources(r).join(", ")].filter(Boolean).join(" · "))),
-      h("td", { class: "small muted" }, r.doi || ""),
-      h("td", { class: "num" }, btn("Un-tag", async () => { if (await decide([r.id], { dup: false })) renderTab(); }, "sm", { disabled: !S.editable }))));
+  page.append(card("Merging in Zotero instead", "zotero", h("ol", { class: "steps-list" },
+    h("li", null, "Click ", h("b", null, "Open Zotero’s Duplicate Items"), ". It lists duplicates across the whole library, not only this review."),
+    h("li", null, "Select a set, choose the master item and the field versions to keep, then click ", h("b", null, "Merge"), "."),
+    h("li", null, "Come back here and click ", h("b", null, "Reload"), " in the banner (or press F5): each merged-away copy is counted as a duplicate. The plugin has to see the copies while they are in the Zotero trash, which Zotero empties after 30 days by default.")),
+  { sub: "Same result, Zotero’s own interface" }));
+
+  if (tagged.length) {
+    const untagAll = btn("Un-tag all", async () => {
+      const ok = await modal({ title: "Remove all duplicate tags?", body: h("p", null, `${plural(tagged.length, "record")} will go back into title/abstract screening.`), confirmLabel: "Un-tag all", danger: true });
+      if (ok && (await decide(tagged.map((r) => r.id), { dup: false }))) renderTab();
+    }, "sm", { disabled: !S.editable });
+    const tbody = h("tbody");
+    for (const r of tagged.slice(0, 500)) {
+      tbody.append(h("tr", null,
+        h("td", null, h("div", null, r.title || "(untitled)"), h("div", { class: "hint" }, [r.creators, r.year, Core.effectiveSources(r).join(", ")].filter(Boolean).join(" · "))),
+        h("td", { class: "small muted" }, r.doi || ""),
+        h("td", { class: "num" }, btn("Un-tag", async () => { if (await decide([r.id], { dup: false })) renderTab(); }, "sm", { disabled: !S.editable }))));
+    }
+    page.append(card(`Tagged as duplicate, not merged (${tagged.length})`, "copy",
+      [h("p", { class: "hint", style: "padding:0 18px" }, "Older method: both items stay in Zotero and the copy carries the tag ", h("code", null, `${Core.tagPrefix(c.code)}dup`), ". Still counted as duplicates; merging is cleaner."),
+        h("table", { class: "data" }, tbody)],
+      { right: untagAll, bodyStyle: "padding:8px 0" }));
   }
-  page.append(card(`Tagged duplicates (${tagged.length})`, "copy",
-    tagged.length ? h("table", { class: "data" }, tbody) : h("p", { class: "muted", style: "padding:0 18px" }, "None yet."),
-    { right: untagAll, bodyStyle: "padding:8px 0" }));
 }
+
+/** Run Zotero's duplicate detection plus the plugin's DOI/PMID/title matching over the review's records. */
+async function scanDuplicates() {
+  const t0 = Date.now();
+  const candidates = S.records.filter((r) => Core.classify(r, S.config).origin === "main" && !Core.removedAs(r.decision));
+  let zoteroSets = [];
+  try {
+    zoteroSets = await A.zoteroDuplicateSets(S.libraryID, candidates.map((r) => r.id));
+  } catch (e) {
+    Zotero.logError(e);
+    toast("Zotero’s duplicate detection failed; showing DOI, PMID and title matches only.", { kind: "err" });
+  }
+  S.dedup.groups = Core.findDuplicateGroups(candidates, { zoteroSets, notDuplicates: S.config.notDuplicates });
+  S.dedup.keep = new Map(S.dedup.groups.map((g, i) => [i, g.keepId]));
+  S.dedup.skip = new Set();
+  S.dedup.limit = 150;
+  setStatus(`Duplicate scan: ${plural(S.dedup.groups.length, "group")} in ${Date.now() - t0} ms`);
+  renderTab();
+}
+
+function openZoteroDuplicates() {
+  const win = Zotero.getMainWindow();
+  if (!win || !A.openZoteroDuplicates(win, S.libraryID)) {
+    toast("Open Zotero’s main window first.", { kind: "err" });
+    return;
+  }
+  win.focus();
+}
+
+/** The group with the user's choice of record to keep, as { ids, keepId }. */
+function groupPlan(g) {
+  const i = S.dedup.groups.indexOf(g);
+  return { ids: g.ids, keepId: S.dedup.keep.get(i) ?? g.keepId };
+}
+
+/** Zotero merges only items of one type. */
+function mergeable(g) {
+  return new Set(g.ids.map((id) => S.byId.get(id).itemTypeID)).size === 1;
+}
+
+async function mergeGroups(gs) {
+  if (!gs.length) return;
+  const plans = gs.map(groupPlan).map((p) => ({
+    keep: S.byId.get(p.keepId),
+    others: p.ids.filter((id) => id !== p.keepId).map((id) => S.byId.get(id)),
+  }));
+  const copies = plans.reduce((n, p) => n + p.others.length, 0);
+  const ok = await modal({
+    title: gs.length === 1 ? "Merge this group in Zotero?" : `Merge ${gs.length} groups in Zotero?`,
+    body: [
+      h("p", null, `Each group is merged into the record marked Keep, exactly like Zotero’s own Merge: notes, attachments, tags and collections move to it, and the ${plural(copies, "other copy", "other copies")} go to the Zotero trash.`),
+      h("p", null, "The copies are counted under “Duplicate records removed” in the PRISMA diagram. To undo, use Edit → Undo in Zotero’s main window, or restore them from the trash."),
+    ],
+    confirmLabel: gs.length === 1 ? "Merge" : `Merge ${gs.length} groups`,
+  });
+  if (!ok) return;
+  // note the copies and their sources first, so they stay counted even if the trash is emptied right away
+  for (const p of plans) Core.recordMerge(S.config, p.keep, p.others);
+  await saveNow();
+  const failed = [];
+  let done = 0;
+  setStatus(`Merging ${plural(plans.length, "group")}…`);
+  for (const p of plans) {
+    try {
+      await A.mergeRecords(S.config.code, p.keep.id, p.others.map((r) => r.id));
+      done++;
+    } catch (e) {
+      failed.push(`${truncate(p.keep.title, 60)}: ${e.message || e}`);
+    }
+  }
+  S.dedup.groups = null;
+  await reload();
+  await saveNow();
+  if (failed.length) toast(`${done} merged, ${failed.length} failed. ${failed[0]}`, { kind: "err", ms: 9000 });
+  else toast(`Merged ${plural(done, "group")}; ${plural(copies, "copy", "copies")} moved to the Zotero trash.`, { kind: "include" });
+}
+
+function markNotDuplicates(g) {
+  S.config.notDuplicates.push(g.ids.map((id) => S.byId.get(id).key));
+  scheduleSave();
+  const i = S.dedup.groups.indexOf(g);
+  S.dedup.groups.splice(i, 1);
+  // keep each remaining group's chosen record and tick state at its new index
+  const keep = new Map();
+  const skip = new Set();
+  S.dedup.groups.forEach((x, j) => {
+    const old = j < i ? j : j + 1;
+    keep.set(j, S.dedup.keep.get(old));
+    if (S.dedup.skip.has(old)) skip.add(j);
+  });
+  S.dedup.keep = keep;
+  S.dedup.skip = skip;
+  renderTab();
+  toast("Marked as not duplicates; this group will not come back.");
+}
+
+const MATCH_LABEL = { Zotero: "Zotero match", DOI: "Same DOI", PMID: "Same PMID", "title+year": "Same title" };
 
 function dedupGroup(g, i) {
   const skipped = S.dedup.skip.has(i);
-  const applyChk = h("input", { type: "checkbox", checked: !skipped, title: "Tag this group" });
+  const canMerge = mergeable(g);
+  const applyChk = h("input", { type: "checkbox", checked: !skipped && canMerge, disabled: !canMerge, title: "Include this group in “Merge all”" });
   applyChk.addEventListener("change", () => {
     if (applyChk.checked) S.dedup.skip.delete(i);
     else S.dedup.skip.add(i);
     renderTab();
   });
-  const box = h("div", { class: `dgroup${skipped ? " skipped" : ""}` },
+  const others = () => g.ids.filter((id) => id !== (S.dedup.keep.get(i) ?? g.keepId));
+  const box = h("div", { class: `dgroup${skipped && canMerge ? " skipped" : ""}${canMerge ? "" : " mixed"}` },
     h("div", { class: "dhead" }, applyChk, h("b", null, `Group ${i + 1}`),
-      g.reasons.map((r) => pill(r, "acc")),
-      h("span", { class: "grow" }), h("span", { class: "hint" }, plural(g.ids.length, "record"))));
+      g.reasons.map((r) => pill(MATCH_LABEL[r] || r, "acc")),
+      h("span", { class: "grow" }),
+      canMerge ? null : h("span", { class: "hint warn-text" }, "Different item types: Zotero cannot merge them"),
+      btn("Not duplicates", () => markNotDuplicates(g), "sm ghost", { disabled: !S.editable }),
+      canMerge
+        ? btn("Merge", () => mergeGroups([g]), "sm", { icon: "layers", disabled: !S.editable, busy: true })
+        : btn("Tag as duplicate", async () => { if (await decide(others(), { dup: true })) { S.dedup.groups = null; renderTab(); } }, "sm", { disabled: !S.editable })));
   for (const id of g.ids) {
     const r = S.byId.get(id);
-    const keep = S.dedup.keep.get(i) === id;
+    const keep = (S.dedup.keep.get(i) ?? g.keepId) === id;
     const radio = h("input", { type: "radio", name: `keep-${i}`, checked: keep });
     radio.addEventListener("change", () => { S.dedup.keep.set(i, id); renderTab(); });
     box.append(h("div", { class: `dmember${keep ? "" : " drop"}` },
-      h("label", { class: "keep-toggle" }, radio, keep ? pill("Keep", "inc") : pill("Duplicate", "exc")),
+      h("label", { class: "keep-toggle" }, radio, keep ? pill("Keep", "inc") : pill(canMerge ? "Merge in" : "Duplicate", "exc")),
       h("div", null,
         h("div", { class: "d-title" }, r.title || "(untitled)", r.year ? ` (${r.year})` : ""),
         h("div", { class: "d-meta" }, [
-          r.creators, r.venue, `sources: ${Core.effectiveSources(r).join(", ")}`,
-          r.doi ? `DOI ${r.doi}` : "no DOI", r.files ? "has file" : "no file", `added ${String(r.dateAdded).slice(0, 10)}`,
+          r.creators, r.venue, canMerge ? null : r.itemType, `source: ${Core.effectiveSources(r).join(", ")}`,
+          r.doi ? `DOI ${r.doi}` : "no DOI", r.abstract ? "abstract" : "no abstract", r.files ? "has file" : "no file", `added ${String(r.dateAdded).slice(0, 10)}`,
         ].filter(Boolean).join(" · "))),
       iconBtn("zotero", "Show in Zotero", () => showInZotero(id), { sm: true })));
   }

@@ -386,6 +386,119 @@ async function run() {
   const finalNote = (await A.findReview(libraryID, root.key)).review;
   ok("note summary saved on window close", finalNote && /Studies included: 1/.test(finalNote.note.getNote()), finalNote && finalNote.note.getNote().slice(0, 600));
 
+  // ---- deduplication with Zotero's own detection and merge, in a one-search review
+  const mt = await mkColl("Merge test");
+  const mkM = async (title, o) => {
+    const it = new Zotero.Item(o.type || "journalArticle");
+    it.libraryID = libraryID;
+    it.setField("title", title);
+    if (o.doi) it.setField("DOI", o.doi);
+    it.setField("date", String(o.year));
+    if (o.abstract) it.setField("abstractNote", o.abstract);
+    it.setCreators([{ firstName: o.first || "Jo", lastName: o.last || "Okafor", creatorType: "author" }]);
+    it.setCollections([mt.id]);
+    await it.saveTx();
+    return it;
+  };
+  const M = {};
+  // Zotero matches these on normalised title + year within one + shared author (the plugin's own title match would too)
+  M.a1 = await mkM("Deep learning for single-photon depth imaging", { year: 2020, doi: "10.2000/m", abstract: "x" });
+  M.a2 = await mkM("Deep-learning for single photon depth imaging.", { year: 2021 });
+  // same DOI, different titles
+  M.b1 = await mkM("Photon counting lidar for mobile robots", { year: 2019, doi: "10.2000/n", abstract: "y" });
+  M.b2 = await mkM("Mobile robot navigation with photon-counting lidar", { year: 2019, doi: "10.2000/N", last: "Lee" });
+  // same work as a book and an article: Zotero cannot merge different item types
+  M.c1 = await mkM("Single photon sensing in field robotics", { year: 2022, type: "book" });
+  M.c2 = await mkM("Single photon sensing in field robotics", { year: 2022 });
+  M.d = await mkM("An unrelated paper about grasping", { year: 2020, doi: "10.2000/z" });
+  const mtCfg = Core.normalizeConfig(Object.assign(Core.defaultConfig({ name: "Merge test", code: "mt", collectionKey: mt.key }), {
+    sourceMode: "single", singleSource: "Scopus",
+  }));
+  mtCfg.protocol.rqs = [{ id: "RQ1", text: "q" }];
+  mtCfg.protocol.registeredAt = new Date().toISOString();
+  await A.saveReview(libraryID, mtCfg, null, null);
+  const mw = Zotero.PrismaPipeline.openReview(win, libraryID, mt.key);
+  await waitFor(() => mw.document && mw.document.querySelector("#steps .step") && /Identified 7/.test(mw.document.getElementById("pipeline").textContent), 15000, "merge review");
+  const mstep = (tab) => mw.document.querySelector(`#steps button[data-tab="${tab}"]`).click();
+  const mbtn = (re, root = mw.document) => [...root.querySelectorAll("button")].find((b) => re.test(b.textContent));
+  const groupsShown = () => [...mw.document.querySelectorAll(".dgroup")].map((g) => ({
+    el: g,
+    ids: [...g.querySelectorAll(".dmember")].map((x) => x.querySelector(".d-title").textContent),
+    pills: [...g.querySelectorAll(".dhead .pill")].map((x) => x.textContent),
+  }));
+  mstep("dedup");
+  await Zotero.Promise.delay(300);
+  mbtn(/^Find duplicates$/).click();
+  await waitFor(() => /Duplicate scan: 3 groups/.test(mw.document.getElementById("status").textContent), 10000, "dedup scan");
+  const gs1 = groupsShown();
+  const gA = gs1.find((g) => g.ids.some((t) => /Deep learning/.test(t)));
+  const gB = gs1.find((g) => g.ids.some((t) => /Photon counting lidar/.test(t)));
+  const gC = gs1.find((g) => g.ids.some((t) => /field robotics/.test(t)));
+  ok("Zotero's detection finds the near-identical titles", gA && gA.pills.includes("Zotero match"), gs1.map((g) => g.pills));
+  ok("the same DOI with different titles is grouped", gB && gB.pills.includes("Same DOI"), gB && gB.pills);
+  ok("a book and an article are offered 'Tag as duplicate', not merge", gC && !mbtn(/^Merge$/, gC.el) && !!mbtn(/Tag as duplicate/, gC.el));
+  mbtn(/Not duplicates/, gC.el).click();
+  await Zotero.Promise.delay(300);
+  ok("'Not duplicates' hides the group", groupsShown().length === 2, groupsShown().length);
+  mbtn(/^Merge 2 groups$/).click();
+  await waitFor(() => mw.document.querySelector(".modal"), 5000, "merge modal");
+  mw.document.querySelector(".modal .btn.primary").click();
+  await waitFor(() => M.a2.deleted && M.b2.deleted, 15000, "merged copies in the trash");
+  ok("merge keeps the most complete record and trashes the copies", !M.a1.deleted && !M.b1.deleted);
+  ok("Zotero records the merge on the kept item", M.a1.getRelationsByPredicate(Zotero.Relations.replacedItemPredicate).length === 1);
+  await waitFor(() => /Identified 7/.test(mw.document.getElementById("pipeline").textContent) && /duplicates 2/.test(mw.document.getElementById("pipeline").textContent), 8000, "merged counts").catch(() => {});
+  ok("merged copies still count: identified 7, duplicates 2", /Identified 7 · duplicates 2/.test(mw.document.getElementById("pipeline").textContent), mw.document.getElementById("pipeline").textContent);
+  mw.close();
+  await Zotero.Promise.delay(300);
+  let mtSaved = (await A.findReview(libraryID, mt.key)).review.config;
+  ok("the merges and the 'not duplicates' set are saved in the review note",
+    Object.values(mtSaved.merged).flat().length === 2 && mtSaved.notDuplicates.length === 1, { merged: mtSaved.merged, notDuplicates: mtSaved.notDuplicates });
+
+  // Edit -> Undo in Zotero: the copy comes back and is not counted twice
+  const canUndo = Zotero.UndoHistory && Zotero.UndoHistory.canUndo();
+  if (canUndo) {
+    await Zotero.UndoHistory.undo();
+    await Zotero.Promise.delay(500);
+  }
+  ok("Zotero can undo the merge", canUndo && !M.b2.deleted, { canUndo, b2deleted: M.b2.deleted });
+  let recs2 = await A.loadRecords(mtSaved, libraryID);
+  Core.syncMerged(mtSaved, recs2, {});
+  let f2 = Core.computeFlow(recs2, mtSaved);
+  ok("after the undo: identified 7, duplicates 1 (no double count)", f2.main.identified === 7 && f2.main.duplicates === 1, [f2.main.identified, f2.main.duplicates]);
+
+  // a merge done in Zotero after the copy was tagged as a duplicate: the kept item inherits the tag
+  await A.applyFields([M.b2.id], "mt", { dup: true });
+  await Zotero.Items.merge(M.b1, [M.b2]);
+  const mw2 = Zotero.PrismaPipeline.openReview(win, libraryID, mt.key);
+  await waitFor(() => mw2.document && mw2.document.querySelector("#steps .step") && /Identified/.test(mw2.document.getElementById("pipeline").textContent), 15000, "merge review 2");
+  mw2.document.querySelector('#steps button[data-tab="dedup"]').click();
+  await Zotero.Promise.delay(400);
+  const clearBtn = [...mw2.document.querySelectorAll("button")].find((b) => b.textContent === "Clear the tag");
+  ok("a merged record that inherited the duplicate tag is flagged", !!clearBtn && M.b1.getTags().some((t) => t.tag === "prisma:mt:dup"));
+  clearBtn.click();
+  await waitFor(() => !M.b1.getTags().some((t) => t.tag === "prisma:mt:dup"), 5000, "clear dup tag");
+  await Zotero.Promise.delay(400);
+  ok("a merge done in Zotero is counted from the trash: identified 7, duplicates 2", /Identified 7 · duplicates 2/.test(mw2.document.getElementById("pipeline").textContent), mw2.document.getElementById("pipeline").textContent);
+  mw2.close();
+  await Zotero.Promise.delay(300);
+
+  // a merge whose copy was purged before the plugin saw it: reported, counted on request
+  const e1 = await mkM("Event cameras versus SPAD arrays for drones", { year: 2023, doi: "10.2000/e" });
+  const e2 = await mkM("Event cameras versus SPAD arrays for drones", { year: 2023, doi: "10.2000/e" });
+  await Zotero.Items.merge(e1, [e2]);
+  await e2.eraseTx();
+  const mw3 = Zotero.PrismaPipeline.openReview(win, libraryID, mt.key);
+  await waitFor(() => mw3.document && mw3.document.querySelector("#steps .step") && /Identified/.test(mw3.document.getElementById("pipeline").textContent), 15000, "merge review 3");
+  mw3.document.querySelector('#steps button[data-tab="dedup"]').click();
+  await Zotero.Promise.delay(400);
+  ok("a purged merge is reported as not counted", /Identified 8 · duplicates 2/.test(mw3.document.getElementById("pipeline").textContent)
+    && !!mw3.document.querySelector(".callout.warn") && /1 merge not counted/.test(mw3.document.querySelector(".callout.warn").textContent), mw3.document.getElementById("pipeline").textContent);
+  [...mw3.document.querySelectorAll("button")].find((b) => /Count them as duplicates/.test(b.textContent)).click();
+  await waitFor(() => /Identified 9 · duplicates 3/.test(mw3.document.getElementById("pipeline").textContent), 5000, "count purged").catch(() => {});
+  ok("'Count them' adds it: identified 9, duplicates 3", /Identified 9 · duplicates 3/.test(mw3.document.getElementById("pipeline").textContent), mw3.document.getElementById("pipeline").textContent);
+  mw3.close();
+  await Zotero.Promise.delay(300);
+
   R.consoleErrors = consoleErrors;
   R.passed = R.checks.filter((c) => c.pass).length;
   R.failed = R.checks.filter((c) => !c.pass).length;
