@@ -3,8 +3,8 @@
     "zotero-prisma@n0t1cs.github.io": {
       "updates": [
         {
-          "version": "0.2.0",
-          "update_link": "https://github.com/n0t1cs/zotero-prisma/releases/download/v0.2.0/zotero-prisma-0.2.0.xpi",
+          "version": "0.3.0",
+          "update_link": "https://github.com/n0t1cs/zotero-prisma/releases/download/v0.3.0/zotero-prisma-0.3.0.xpi",
           "applications": {
             "zotero": {
               "strict_min_version": "9.999",

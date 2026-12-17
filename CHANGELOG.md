@@ -2,6 +2,22 @@
 
 All notable changes are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-12-17
+
+### Added
+- **Default eligibility criteria** for new reviews (four inclusion, four exclusion, from PRISMA-P item 8), marked until reworded; **Add default criteria** for older reviews with empty lists. Research questions stay mandatory, with no default.
+- **PRISMA guidance**: a top-bar menu with the official PRISMA 2020, PRISMA-P, PRISMA-S, extension, translation and registration pages, and a strip on every step naming the PRISMA 2020 items it relates to.
+- **Labels and research questions per paper**: tick the research questions a record answers and topic labels (defined in the protocol or typed while screening, `L`). Sidebar filters, chips in the list, a report table of included reports per research question and label, CSV columns, counts JSON and review note. Labels sit outside the registration lock.
+- **Deduplication on Zotero's own duplicate detection and merge.** *Find duplicates* runs Zotero's engine (as in *Duplicate Items*) plus DOI/PMID matching; *Merge* uses Zotero's own merge (undoable with Edit → Undo). Merges done in Zotero's *Duplicate Items* are counted too: the plugin reads the merge link, checks the merged-away copy in the trash, and saves it in the review note so it stays counted after the trash is emptied. Works in every source mode, including "the whole collection is one search", where merged copies used to drop out of the counts. *Not duplicates* hides a false match for good. A merged record that inherited a duplicate tag is flagged, with a fix.
+
+### Changed
+- *Find duplicates* now merges copies with Zotero's own merge instead of tagging them. Duplicate tags written by 0.2 are still read and counted; the Deduplication step lists them with **Un-tag**.
+
+### Fixed
+- The update address, release download link and CI badge pointed at a repository that did not exist. The repository is now `n0t1cs/zotero-prisma`, so installed 0.2.0 copies receive this update automatically.
+- After an update without a Zotero restart, the review window could render with the previous version's stylesheet (unstyled page, oversized icons). Each version now has its own chrome address; `test/integration/update.sh` covers it.
+- After "Treat collection as one search", the Sources table kept a stale "(unassigned)" row with 0 records. The placeholder is now dropped once no record falls under it; a count, date or search string typed on it moves to the new source.
+
 ## [0.2.0] - 2026-12-17
 
 ### Added
@@ -11,10 +27,6 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 - Undo (`Ctrl+Z`), keyboard shortcut overview (`?`), "next record after a decision" switch.
 - "The whole collection is one search" source mode for collections without subcollections.
 - Search date and search string per source; protocol export as Markdown; PNG export.
-- **Default eligibility criteria** for new reviews (four inclusion, four exclusion, from PRISMA-P item 8), marked until reworded; **Add default criteria** for older reviews with empty lists. Research questions stay mandatory, with no default.
-- **Deduplication on Zotero's own duplicate detection and merge.** *Find duplicates* runs Zotero's engine (as in *Duplicate Items*) plus DOI/PMID matching; *Merge* uses Zotero's own merge (undoable with Edit → Undo). Merges done in Zotero's *Duplicate Items* are counted too: the plugin reads the merge link, checks the merged-away copy in the trash, and saves it in the review note so it stays counted after the trash is emptied. Works in every source mode, including "the whole collection is one search", where merged copies used to drop out of the counts. *Not duplicates* hides a false match for good. A merged record that inherited a duplicate tag is flagged, with a fix.
-- **Labels and research questions per paper**: tick the research questions a record answers and topic labels (defined in the protocol or typed while screening, `L`). Sidebar filters, chips in the list, a report table of included reports per research question and label, CSV columns, counts JSON and review note. Labels sit outside the registration lock.
-- **PRISMA guidance**: a top-bar menu with the official PRISMA 2020, PRISMA-P, PRISMA-S, extension, translation and registration pages, and a strip on every step naming the PRISMA 2020 items it relates to.
 
 ### Changed
 - The review window is now a six-step stepper (Protocol, Sources, Deduplication, Title/abstract, Full text, PRISMA report) instead of tabs.
@@ -23,14 +35,11 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 - Item context menu: include/exclude asks for a criterion; full-text entries no longer set the title/abstract decision.
 - Plugin ID is now `zotero-prisma@n0t1cs.github.io`. Uninstall a 0.1 build before installing.
 
-### Fixed
-- After an update without a Zotero restart, the review window could render with the previous version's stylesheet (unstyled page, oversized icons). Each version now has its own chrome address; `test/integration/update.sh` covers it.
-- After "Treat collection as one search", the Sources table kept a stale "(unassigned)" row with 0 records. The placeholder is now dropped once no record falls under it; a count, date or search string typed on it moves to the new source.
-
 ## [0.1.0] - 2026-12-17
 
 ### Added
 - First version: sources from subcollections or the Library Catalog field, deduplication (DOI, PMID, title + year), title/abstract and full-text screening, PRISMA 2020 flow diagram (SVG), decision log CSV, counts JSON, review note.
 
+[0.3.0]: https://github.com/n0t1cs/zotero-prisma/releases/tag/v0.3.0
 [0.2.0]: https://github.com/n0t1cs/zotero-prisma/releases/tag/v0.2.0
 [0.1.0]: https://github.com/n0t1cs/zotero-prisma/commits/main
