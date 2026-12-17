@@ -11,6 +11,8 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 - Undo (`Ctrl+Z`), keyboard shortcut overview (`?`), "next record after a decision" switch.
 - "The whole collection is one search" source mode for collections without subcollections.
 - Search date and search string per source; protocol export as Markdown; PNG export.
+- **Default eligibility criteria** for new reviews (four inclusion, four exclusion, from PRISMA-P item 8), marked until reworded; **Add default criteria** for older reviews with empty lists. Research questions stay mandatory, with no default.
+- **PRISMA guidance**: a top-bar menu with the official PRISMA 2020, PRISMA-P, PRISMA-S, extension, translation and registration pages, and a strip on every step naming the PRISMA 2020 items it relates to.
 
 ### Changed
 - The review window is now a six-step stepper (Protocol, Sources, Deduplication, Title/abstract, Full text, PRISMA report) instead of tabs.

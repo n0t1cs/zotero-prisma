@@ -49,6 +49,74 @@
     "Language",
   ];
 
+  /**
+   * Eligibility criteria a new protocol starts with: generic report characteristics (topic, study
+   * type, publication status, language) as listed in PRISMA-P 2015 item 8 and PRISMA 2020 item 5.
+   * Each exclusion mirrors an inclusion, so every exclude has a matching reason. The reviewer edits
+   * them before registering. Research questions have no default: the reviewer must write them.
+   */
+  const DEFAULT_CRITERIA = {
+    include: [
+      "Addresses at least one of the research questions",
+      "Primary study that reports original results",
+      "Peer-reviewed journal article or full conference paper",
+      "Written in English",
+    ],
+    exclude: [
+      "Does not address any of the research questions",
+      "Secondary study (review, survey or meta-analysis)",
+      "Not peer-reviewed or not a full paper (preprint, thesis, patent, editorial, abstract only)",
+      "Not written in English",
+    ],
+  };
+
+  /**
+   * Official PRISMA documents, checked 2026-12-17. PRISMA 2020 is the current reporting guideline
+   * (it replaces PRISMA 2009); PRISMA-P 2015 is the current protocol guideline (an update is listed
+   * as in development). Pages on prisma-statement.org link to the papers and the Word templates.
+   */
+  const PRISMA_LINKS = {
+    statement: { title: "PRISMA 2020 statement", sub: "Page MJ, et al. BMJ 2021;372:n71", url: "https://www.prisma-statement.org/prisma-2020" },
+    checklist: { title: "PRISMA 2020 checklist", sub: "The 27 items to report, and the abstract checklist", url: "https://www.prisma-statement.org/prisma-2020-checklist" },
+    elaboration: { title: "PRISMA 2020 explanation and elaboration", sub: "What each item means, with examples · BMJ 2021;372:n160", url: "https://www.prisma-statement.org/prisma-2020-explanation-elaboration" },
+    flowDiagram: { title: "PRISMA 2020 flow diagram templates", sub: "Official Word templates, new and updated reviews", url: "https://www.prisma-statement.org/prisma-2020-flow-diagram" },
+    protocols: { title: "PRISMA-P 2015 (protocols)", sub: "What a review protocol contains · Syst Rev 2015;4:1", url: "https://www.prisma-statement.org/protocols" },
+    search: { title: "PRISMA-S (literature searches)", sub: "How to report each search · Syst Rev 2021;10:39", url: "https://www.prisma-statement.org/prisma-search" },
+    extensions: { title: "PRISMA extensions", sub: "Scoping reviews, network meta-analysis and others", url: "https://www.prisma-statement.org/extensions" },
+    translations: { title: "PRISMA translations", sub: "The statement and checklist in other languages", url: "https://www.prisma-statement.org/translations" },
+    equator: { title: "PRISMA on the EQUATOR Network", sub: "Reporting guideline library entry", url: "https://www.equator-network.org/reporting-guidelines/prisma/" },
+    osf: { title: "OSF Registries", sub: "Register the protocol (any field)", url: "https://osf.io/registries" },
+    prospero: { title: "PROSPERO", sub: "Register the protocol (reviews with a health-related outcome)", url: "https://www.crd.york.ac.uk/prospero/" },
+  };
+
+  /** What PRISMA asks at each step of the window, and which documents explain it. */
+  const STEP_GUIDANCE = {
+    protocol: {
+      note: "PRISMA 2020 item 4 (objectives or questions), item 5 (eligibility criteria) and item 24 (registration and protocol). PRISMA-P 2015 lists what the protocol itself should contain.",
+      links: ["protocols", "elaboration", "osf", "prospero"],
+    },
+    sources: {
+      note: "PRISMA 2020 item 6 (information sources, with the date each was searched) and item 7 (the full search strategy). PRISMA-S details what to report for each search.",
+      links: ["search", "elaboration"],
+    },
+    dedup: {
+      note: "Duplicates removed before screening appear in the identification part of the flow diagram (PRISMA 2020 item 16a).",
+      links: ["flowDiagram", "elaboration"],
+    },
+    ta: {
+      note: "PRISMA 2020 item 8 (selection process): how many reviewers screened each record, whether they worked independently, and any automation tools used.",
+      links: ["elaboration", "checklist"],
+    },
+    ft: {
+      note: "PRISMA 2020 item 8 (selection process) and item 16b: cite reports that seem to meet the criteria but were excluded, and say why.",
+      links: ["elaboration", "checklist"],
+    },
+    report: {
+      note: "PRISMA 2020 item 16a: report the results of the search and selection, ideally with this flow diagram. Check the whole report against the 27-item checklist.",
+      links: ["flowDiagram", "checklist", "statement"],
+    },
+  };
+
   // ---------------------------------------------------------------- tags
 
   function tagPrefix(code) {
@@ -224,6 +292,37 @@
       for (const x of p[key]) if (!x.text) out.push(`${x.id} is empty: write it or remove it.`);
     }
     return out;
+  }
+
+  /** A new protocol: no research questions (the reviewer writes them), default eligibility criteria. */
+  function defaultProtocol() {
+    const p = emptyProtocol();
+    addDefaultCriteria(p, ["include", "exclude"]);
+    return p;
+  }
+
+  /**
+   * Append the default criteria to the given lists ("include", "exclude"), skipping any whose text
+   * is already there. Returns the number added.
+   */
+  function addDefaultCriteria(protocol, keys) {
+    let added = 0;
+    for (const [prefix, key] of [["IC", "include"], ["EC", "exclude"]]) {
+      if (!keys.includes(key)) continue;
+      const have = new Set(protocol[key].map((x) => x.text.toLowerCase()));
+      for (const text of DEFAULT_CRITERIA[key]) {
+        if (have.has(text.toLowerCase())) continue;
+        protocol[key].push({ id: nextProtocolId(protocol, prefix), text });
+        added++;
+      }
+    }
+    return added;
+  }
+
+  /** IDs of criteria still worded exactly as a default, so the reviewer can be reminded to adapt them. */
+  function unchangedDefaults(protocol) {
+    const defaults = new Set([...DEFAULT_CRITERIA.include, ...DEFAULT_CRITERIA.exclude].map((t) => t.toLowerCase()));
+    return [...protocol.include, ...protocol.exclude].filter((x) => defaults.has(x.text.toLowerCase())).map((x) => x.id);
   }
 
   /** Human-readable list of differences between two protocol versions (for the amendment log). */
@@ -717,7 +816,7 @@
       sourceMode: collectionKey ? "subcollection" : "libraryCatalog",
       singleSource: "",
       sources: {},
-      protocol: emptyProtocol(),
+      protocol: defaultProtocol(),
       highlight: { include: [], exclude: [] },
       created: now,
       modified: now,
@@ -852,9 +951,9 @@
 
   return {
     TAG_ROOT, NOTE_MARKER, SOURCE_TYPES, SOURCE_MODES, MAIN_TYPES, TA_VALUES, FT_VALUES, FLAGS, UNASSIGNED, NO_REASON,
-    DEFAULT_FT_REASONS, PROTOCOL_LISTS,
+    DEFAULT_FT_REASONS, PROTOCOL_LISTS, DEFAULT_CRITERIA, PRISMA_LINKS, STEP_GUIDANCE,
     reasonList, reasonValue, criterion, reasonLabel, reasonKind, reasonProblem,
-    emptyProtocol, normalizeProtocol, nextProtocolId, renumberDraft, isRegistered, protocolProblems, protocolDiff, protocolMarkdown,
+    emptyProtocol, defaultProtocol, addDefaultCriteria, unchangedDefaults, normalizeProtocol, nextProtocolId, renumberDraft, isRegistered, protocolProblems, protocolDiff, protocolMarkdown,
     tagPrefix, isValidCode, slugCode, parseDecision, emptyDecision, tagEdits, columnStatus,
     normDOI, extractPMID, extractDOIFromExtra, normTitle, parseYear,
     findDuplicateGroups,

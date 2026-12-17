@@ -197,6 +197,7 @@ test("guess source types", () => {
 
 test("review note round-trip", () => {
   const cfg = C.normalizeConfig(C.defaultConfig({ name: `A <b>"tricky"</b> & 'name' — ü`, code: "sr", collectionKey: "ABCD2345" }));
+  cfg.protocol = C.emptyProtocol();
   cfg.protocol.exclude.push({ id: "EC1", text: "Reason with </pre> inside & stuff" });
   cfg.protocol.rqs.push({ id: "RQ1", text: "What <works>?" });
   cfg.protocol.seq.EC = 1;
@@ -330,3 +331,43 @@ test("config: source modes", () => {
   assert.equal(C.normalizeConfig({ code: "sr", name: "x", sourceMode: "subcollection" }).sourceMode, "libraryCatalog", "no collection, no subcollections");
   assert.equal(C.normalizeConfig({ code: "sr", name: "x", sourceMode: "bogus", collectionKey: "K" }).sourceMode, "subcollection");
 });
+
+test("protocol: default criteria, no default research questions", () => {
+  const cfg = C.normalizeConfig(C.defaultConfig({ name: "x", code: "sr", collectionKey: "K" }));
+  const p = cfg.protocol;
+  assert.deepEqual(p.include.map((x) => x.id), ["IC1", "IC2", "IC3", "IC4"]);
+  assert.deepEqual(p.exclude.map((x) => x.id), ["EC1", "EC2", "EC3", "EC4"]);
+  assert.deepEqual(p.include.map((x) => x.text), C.DEFAULT_CRITERIA.include);
+  assert.deepEqual(p.exclude.map((x) => x.text), C.DEFAULT_CRITERIA.exclude);
+  assert.equal(p.rqs.length, 0);
+  assert.equal(p.seq.IC, 4);
+  assert.deepEqual(C.protocolProblems(cfg), ["Add at least one research question."], "only the research question is missing");
+  assert.equal(C.unchangedDefaults(p).length, 8);
+
+  // an empty (migrated) draft gets them on request, only in the lists asked for, without duplicates
+  const q = C.emptyProtocol();
+  q.include.push({ id: "IC1", text: "Uses a SPAD sensor" });
+  q.seq.IC = 1;
+  assert.equal(C.addDefaultCriteria(q, ["exclude"]), 4);
+  assert.deepEqual(q.include.map((x) => x.text), ["Uses a SPAD sensor"], "own inclusion list untouched");
+  assert.equal(C.addDefaultCriteria(q, ["exclude"]), 0, "no duplicates on a second call");
+  assert.equal(C.addDefaultCriteria(q, ["include"]), 4);
+  assert.deepEqual(q.include.map((x) => x.id), ["IC1", "IC2", "IC3", "IC4", "IC5"]);
+
+  // rewording a default takes it off the reminder list
+  p.include[1].text = "Primary study with robot experiments";
+  assert.deepEqual(C.unchangedDefaults(p).includes("IC2"), false);
+});
+
+test("PRISMA guidance links", () => {
+  for (const [key, link] of Object.entries(C.PRISMA_LINKS)) {
+    assert.match(link.url, /^https:\/\/[a-z0-9.-]+\.[a-z]{2,}\//, key);
+    assert.ok(link.title && link.sub, key);
+  }
+  for (const step of ["protocol", "sources", "dedup", "ta", "ft", "report"]) {
+    const g = C.STEP_GUIDANCE[step];
+    assert.ok(g && g.note && g.links.length, step);
+    for (const k of g.links) assert.ok(C.PRISMA_LINKS[k], `${step} -> ${k}`);
+  }
+});
+

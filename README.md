@@ -7,7 +7,7 @@ Runs a PRISMA 2020 systematic-review pipeline on a Zotero **collection** or a wh
 
 registered protocol (research questions, inclusion/exclusion criteria) → identification (counts per source) → deduplication → title/abstract screening → full-text retrieval and eligibility → PRISMA 2020 flow diagram (SVG/PNG) and exports. Every include and exclude cites the protocol criteria.
 
-Tested against Zotero 10.0.11: 17 unit tests, a 39-check integration test that runs inside a real, headless Zotero, and an update-without-restart test.
+Tested against Zotero 10.0.11: 19 unit tests, a 44-check integration test that runs inside a real, headless Zotero, and an update-without-restart test.
 
 ![Title/abstract screening: filters, record list, and the record with the criteria it cites](docs/screenshots/3-ta-screening.png)
 
@@ -93,6 +93,26 @@ Editing tags by hand is supported, and the open review window picks the change u
 - English UI only. The Fluent file is used only for menu labels; window strings are hard-coded.
 - No native `<select>`/date popups: in Zotero's non-browser windows they open without a themed surface, so every dropdown, menu and dialog in the review window is drawn by `content/ui.js`.
 - The PNG is rasterised at 2×. For publication, use the SVG.
+
+## PRISMA documents
+
+The window links to these from the **PRISMA guidance** menu (top right) and from a guidance strip on every step, which names the PRISMA 2020 items that step relates to. Checked on 2026-12-17: PRISMA 2020 is the current reporting guideline and PRISMA-P 2015 the current protocol guideline (its update is still in development).
+
+| Document | Link |
+|---|---|
+| PRISMA 2020 statement (Page MJ, et al. *BMJ* 2021;372:n71) | [prisma-statement.org/prisma-2020](https://www.prisma-statement.org/prisma-2020) · [doi:10.1136/bmj.n71](https://doi.org/10.1136/bmj.n71) |
+| PRISMA 2020 checklist (27 items) and abstract checklist | [prisma-statement.org/prisma-2020-checklist](https://www.prisma-statement.org/prisma-2020-checklist) |
+| PRISMA 2020 explanation and elaboration (*BMJ* 2021;372:n160) | [prisma-statement.org/prisma-2020-explanation-elaboration](https://www.prisma-statement.org/prisma-2020-explanation-elaboration) · [doi:10.1136/bmj.n160](https://doi.org/10.1136/bmj.n160) |
+| PRISMA 2020 flow diagram templates | [prisma-statement.org/prisma-2020-flow-diagram](https://www.prisma-statement.org/prisma-2020-flow-diagram) |
+| PRISMA-P 2015, protocols (*Syst Rev* 2015;4:1) | [prisma-statement.org/protocols](https://www.prisma-statement.org/protocols) · [doi:10.1186/2046-4053-4-1](https://doi.org/10.1186/2046-4053-4-1) |
+| PRISMA-S, literature searches (*Syst Rev* 2021;10:39) | [prisma-statement.org/prisma-search](https://www.prisma-statement.org/prisma-search) · [doi:10.1186/s13643-020-01542-z](https://doi.org/10.1186/s13643-020-01542-z) |
+| Extensions and translations | [extensions](https://www.prisma-statement.org/extensions) · [translations](https://www.prisma-statement.org/translations) |
+| EQUATOR Network entry | [equator-network.org/reporting-guidelines/prisma](https://www.equator-network.org/reporting-guidelines/prisma/) |
+| Protocol registration | [OSF Registries](https://osf.io/registries) (any field) · [PROSPERO](https://www.crd.york.ac.uk/prospero/) (reviews with a health-related outcome) |
+
+## Default eligibility criteria
+
+A new review starts with four inclusion and four exclusion criteria: generic report characteristics from PRISMA-P item 8 (topic, primary study, peer review, language), each exclusion mirroring an inclusion. Edit or remove them before registering; the Protocol step marks the ones still in their default wording. Research questions have no default: the protocol cannot be registered until you write at least one. A review created before 0.2 gets an **Add default criteria** button while its criteria lists are empty.
 
 ## Citing
 

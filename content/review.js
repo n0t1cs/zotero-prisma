@@ -153,6 +153,8 @@ async function init() {
   S.editable = A.getLibrary(S.libraryID).editable;
   $("review-scope").textContent = A.scopeLabel(S.libraryID, S.collectionKey);
   append($("top-buttons"),
+    menuButton(h("button", { type: "button", class: "btn ghost sm guide-btn", title: "Official PRISMA documents" }, icon("book"), "PRISMA guidance", icon("chevron", "dd-chev")),
+      guidanceMenuItems, { align: "end" }),
     iconBtn("keyboard", "Keyboard shortcuts (?)", showShortcuts),
     iconBtn("refresh", "Reload items and tags from Zotero (F5)", () => reload().catch(fail), { cls: "reload" }));
   document.addEventListener("keydown", onKey);
@@ -515,6 +517,42 @@ function renderTab() {
   }
 }
 
+// ====================================================================== PRISMA guidance
+
+function openGuide(key) {
+  const link = Core.PRISMA_LINKS[key];
+  if (link) Zotero.launchURL(link.url);
+}
+
+/** The "PRISMA guidance" menu in the top bar: every official document, grouped. */
+function guidanceMenuItems() {
+  const item = (key) => ({ label: Core.PRISMA_LINKS[key].title, sub: Core.PRISMA_LINKS[key].sub, icon: "external", onClick: () => openGuide(key) });
+  return [
+    { head: "PRISMA 2020 (current guideline)" }, item("statement"), item("checklist"), item("elaboration"), item("flowDiagram"),
+    "-", { head: "Protocol and registration" }, item("protocols"), item("osf"), item("prospero"),
+    "-", { head: "More" }, item("search"), item("extensions"), item("translations"), item("equator"),
+  ];
+}
+
+function guidanceLinks(step) {
+  return h("div", { class: "guidance-links" }, Core.STEP_GUIDANCE[step].links.map((key) =>
+    h("button", { type: "button", class: "chip", title: Core.PRISMA_LINKS[key].url, dataset: { guide: key }, onclick: () => openGuide(key) },
+      icon("external"), Core.PRISMA_LINKS[key].title)));
+}
+
+/** What PRISMA asks at this step, with links to the documents that explain it. */
+function guidanceStrip(step) {
+  return h("div", { class: "guidance", dataset: { step } }, icon("book"),
+    h("div", null, h("p", null, Core.STEP_GUIDANCE[step].note), guidanceLinks(step)));
+}
+
+function guidanceSideBlock(step) {
+  return h("div", { class: "side-block guidance-side", dataset: { step } },
+    h("div", { class: "side-title" }, "PRISMA guidance"),
+    h("p", { class: "side-note" }, Core.STEP_GUIDANCE[step].note),
+    guidanceLinks(step));
+}
+
 // ====================================================================== protocol
 
 const LIST_META = {
@@ -650,6 +688,7 @@ function renderProtocol(main) {
       h("h2", null, "Review protocol"),
       h("p", { class: "lead" }, "Write and register the research questions and the eligibility criteria before screening. Every include or exclude decision cites these criteria, so the audit trail matches the protocol.")),
     status));
+  page.append(guidanceStrip("protocol"));
 
   if (S.protoEdit) {
     page.append(callout("warn", "edit", "Amending the registered protocol",
@@ -681,7 +720,19 @@ function renderProtocol(main) {
     field("Objective", objective, editable ? "What the review sets out to answer, in one or two sentences." : null),
     field("External registration (optional)", registry, editable ? "PROSPERO, OSF or another registry record, if the protocol is also registered there." : null),
   ]));
-  page.append(card("Research questions", "question", [listEditor("RQ", editable, usage)], { sub: "RQ1, RQ2… are listed in the report and the review note." }));
+  page.append(card("Research questions", "question", [listEditor("RQ", editable, usage)], { sub: "Required: write your own. RQ1, RQ2… are listed in the report and the review note." }));
+  if (!registered && editable) {
+    const empty = ["include", "exclude"].filter((k) => !p[k].length);
+    const defaults = Core.unchangedDefaults(p);
+    if (empty.length) {
+      page.append(callout("info", "info", empty.length === 2 ? "No eligibility criteria yet" : `No ${empty[0] === "include" ? "inclusion" : "exclusion"} criteria yet`,
+        "Start from the default criteria (topic, primary study, peer review, language) and adapt them, or write your own.",
+        [btn("Add default criteria", insertDefaultCriteria, "primary", { icon: "plus" })]));
+    } else if (defaults.length) {
+      page.append(callout("info", "info", `${defaults.join(", ")} ${defaults.length === 1 ? "is a" : "are"} default ${defaults.length === 1 ? "criterion" : "criteria"}`,
+        "Edit or remove them so they fit your review before registering. PRISMA-P item 8 lists what to consider: study characteristics (population, intervention, setting, study design, time frame) and report characteristics (years, language, publication status)."));
+    }
+  }
   page.append(h("div", { class: "grid2", style: "margin-bottom:16px" },
     card("Inclusion criteria", null, [h("p", { class: "hint" }, "Cited when you include a record (pick every one it meets)."), listEditor("IC", editable, usage)], { cls: "accent-inc" }),
     card("Exclusion criteria", null, [h("p", { class: "hint" }, "Cited when you exclude. The first one picked is the primary reason in the PRISMA diagram."), listEditor("EC", editable, usage)], { cls: "accent-exc" })));
@@ -710,6 +761,14 @@ function renderProtocol(main) {
   autosizeAll(page);
 }
 
+function insertDefaultCriteria() {
+  const p = protoTarget();
+  const added = Core.addDefaultCriteria(p, ["include", "exclude"].filter((k) => !p[k].length));
+  protoChanged(true);
+  renderTab();
+  toast(`Added ${added} default ${added === 1 ? "criterion" : "criteria"}. Adapt them to your review.`, { kind: "include" });
+}
+
 async function registerProtocol() {
   const c = S.config;
   for (const key of Object.values(Core.PROTOCOL_LISTS)) {
@@ -726,6 +785,9 @@ async function registerProtocol() {
     body: [
       h("p", null, "This records today’s date as the registration date and unlocks title/abstract and full-text screening."),
       h("p", null, "After that, research questions and criteria change only through a dated amendment with a reason, which the report lists."),
+      Core.unchangedDefaults(c.protocol).length
+        ? h("p", null, h("b", null, `${Core.unchangedDefaults(c.protocol).join(", ")}: `), "still the default wording. Check that they fit your review.")
+        : null,
     ],
     confirmLabel: "Register protocol",
   });
@@ -836,6 +898,7 @@ function renderSources(main) {
   page.append(h("div", { class: "page-head" }, h("div", null,
     h("h2", null, "Sources"),
     h("p", { class: "lead" }, "Where each record came from (PRISMA “Identification”). Record the hit count and the search string of every database so the report can show them."))));
+  page.append(guidanceStrip("sources"));
   page.append(statCards());
 
   const unassigned = S.records.filter((r) => Core.effectiveSources(r).includes(Core.UNASSIGNED)).length;
@@ -959,6 +1022,7 @@ function renderDedup(main) {
         `Scans ${plural(candidates.length, "record")} from databases and registers. Matches on the same DOI, the same PMID, or the same normalised title with a year within ±1. Records with different DOIs are never grouped on title alone. Duplicates get the tag `,
         h("code", null, `${Core.tagPrefix(S.config.code)}dup`), "; nothing is deleted.")),
     btn("Find duplicates", scan, "primary", { icon: "search" })));
+  page.append(guidanceStrip("dedup"));
   page.append(callout("info", "info", "Prefer Zotero’s own merge?",
     "Zotero’s “Duplicate Items” view with “Merge” works too: with subcollection sources the merged item keeps every source membership, so the duplicate counts stay correct."));
 
@@ -1256,6 +1320,8 @@ function renderSidebar(stage) {
   side.append(h("div", { class: "side-block" },
     h("div", { class: "side-title" }, "Research questions", h("span", { class: "grow" }), iconBtn("book", "Open the protocol", () => switchTab("protocol"), { sm: true })),
     h("ul", { class: "rq-list" }, c.protocol.rqs.map((x) => h("li", null, h("b", null, x.id), h("span", null, x.text))))));
+
+  side.append(guidanceSideBlock(stage));
 
   side.append(h("div", { class: "side-block" }, h("div", { class: "side-title" }, "Options"),
     h("div", { style: "padding:0 6px" }, toggle({ checked: v.autoAdvance, label: "Next record after a decision", onChange: (val) => { v.autoAdvance = val; } }))));
@@ -1781,6 +1847,7 @@ function renderReport(main) {
       h("h2", null, "PRISMA 2020 report"),
       h("p", { class: "lead" }, "The flow diagram follows your decisions live. Export it with the decision log and the protocol for the methods section and the supplementary material.")),
     flow.complete ? pill("Complete", "inc", "check") : pill(plural(flow.warnings.length, "open item"), "maybe", "warn")));
+  page.append(guidanceStrip("report"));
 
   const wrap = h("div", { class: "diagram-wrap" });
   const svgDoc = new DOMParser().parseFromString(currentSVG(), "image/svg+xml");

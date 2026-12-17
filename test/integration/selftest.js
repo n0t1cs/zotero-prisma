@@ -201,6 +201,31 @@ async function run() {
   ok("report step shows an SVG diagram", !!rw.document.querySelector(".diagram-wrap svg"));
   ok("no native <select> left in the window", rw.document.querySelectorAll("select").length === 0);
 
+  // PRISMA guidance: a strip or sidebar block on every step, and the top-bar menu opens official pages
+  const launched = [];
+  const realLaunch = Zotero.launchURL;
+  Zotero.launchURL = (u) => launched.push(u);
+  try {
+    const guided = [];
+    for (const tab of ["protocol", "sources", "dedup", "ta", "ft", "report"]) {
+      step(tab);
+      await Zotero.Promise.delay(250);
+      guided.push(!!rw.document.querySelector(`[data-step="${tab}"] .guidance-links .chip`));
+    }
+    ok("every step shows PRISMA guidance links", guided.every(Boolean), guided);
+    rw.document.querySelector('[data-step="report"] .chip[data-guide="flowDiagram"]').click();
+    rw.document.querySelector(".guide-btn").click();
+    await Zotero.Promise.delay(250);
+    const menuItems = [...rw.document.querySelectorAll(".pop .pop-item")];
+    ok("guidance menu lists the official documents", menuItems.length === Object.keys(Core.PRISMA_LINKS).length, menuItems.length);
+    const checklistItem = menuItems.find((b) => /PRISMA 2020 checklist/.test(b.textContent));
+    if (checklistItem) checklistItem.click();
+    await Zotero.Promise.delay(150);
+    ok("guidance links open the official pages", launched[0] === Core.PRISMA_LINKS.flowDiagram.url && launched[1] === Core.PRISMA_LINKS.checklist.url, launched);
+  } finally {
+    Zotero.launchURL = realLaunch;
+  }
+
   // dedup tab: scan button works on live data (all dups already tagged -> 0 groups)
   step("dedup");
   await Zotero.Promise.delay(200);
@@ -264,7 +289,8 @@ async function run() {
   locked.libraryID = libraryID;
   locked.name = "Locked review";
   await locked.saveTx();
-  await A.saveReview(libraryID, Core.normalizeConfig(Core.defaultConfig({ name: "Locked", code: "lk", collectionKey: locked.key })), null, null);
+  // an empty protocol, as a review created before 0.2 has
+  await A.saveReview(libraryID, Core.normalizeConfig(Object.assign(Core.defaultConfig({ name: "Locked", code: "lk", collectionKey: locked.key }), { protocol: Core.emptyProtocol() })), null, null);
   // records directly in the collection, which has no subcollections: they start as "(unassigned)"
   for (const t of ["Loose record one", "Loose record two"]) {
     const it = new Zotero.Item("journalArticle");
@@ -277,6 +303,14 @@ async function run() {
   await waitFor(() => lw.document && lw.document.readyState === "complete" && lw.document.querySelector("#steps .step"), 15000, "locked window");
   await Zotero.Promise.delay(300);
   ok("unregistered review opens on the protocol step", lw.document.querySelector("#steps .step.active").dataset.tab === "protocol");
+  const addDefaults = [...lw.document.querySelectorAll("button")].find((b) => /Add default criteria/.test(b.textContent));
+  ok("empty protocol offers the default criteria", !!addDefaults);
+  if (addDefaults) {
+    addDefaults.click();
+    await Zotero.Promise.delay(300);
+    const ids = [...lw.document.querySelectorAll(".crit-id")].map((e) => e.textContent).join(",");
+    ok("default criteria added as IC1-IC4 and EC1-EC4, no research question", ids === "IC1,IC2,IC3,IC4,EC1,EC2,EC3,EC4", ids);
+  }
   lw.document.querySelector('#steps button[data-tab="ta"]').click();
   await Zotero.Promise.delay(300);
   ok("title/abstract step is locked until registration", !!lw.document.querySelector(".locked-view") && lw.document.querySelector('#steps button[data-tab="ta"]').classList.contains("locked"));
