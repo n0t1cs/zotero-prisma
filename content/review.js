@@ -133,6 +133,8 @@ function autosizeAll(root) {
 // ====================================================================== init
 
 window.addEventListener("load", () => {
+  // The review fills the screen: three panes while screening, a main column and a side rail elsewhere.
+  if (window.windowState !== window.STATE_MAXIMIZED) window.maximize();
   init().catch((e) => {
     fail(e);
     banner(`Could not open the review: ${e.message || e}`, "error");
@@ -546,17 +548,36 @@ function guidanceLinks(step) {
       icon("external"), Core.PRISMA_LINKS[key].title)));
 }
 
-/** What PRISMA asks at this step, with links to the documents that explain it. */
-function guidanceStrip(step) {
-  return h("div", { class: "guidance", dataset: { step } }, icon("book"),
-    h("div", null, h("p", null, Core.STEP_GUIDANCE[step].note), guidanceLinks(step)));
-}
-
 function guidanceSideBlock(step) {
   return h("div", { class: "side-block guidance-side", dataset: { step } },
     h("div", { class: "side-title" }, "PRISMA guidance"),
     h("p", { class: "side-note" }, Core.STEP_GUIDANCE[step].note),
     guidanceLinks(step));
+}
+
+/** The step's guidance as a card in the page's side rail. */
+function guidanceCard(step) {
+  const el = card("PRISMA guidance", "book", [h("p", { class: "rail-note" }, Core.STEP_GUIDANCE[step].note), guidanceLinks(step)], { cls: "guidance-card" });
+  el.dataset.step = step;
+  return el;
+}
+
+/**
+ * A step page: the header across the top, then a main column and a side rail. The rail sits on the
+ * right on wide windows and follows the main column on narrow ones.
+ */
+function stepPage(head) {
+  const col = h("div", { class: "page-main" });
+  const rail = h("aside", { class: "page-rail" });
+  return { page: h("div", { class: "page" }, head, h("div", { class: "page-body" }, col, rail)), col, rail };
+}
+
+function jumpTo(id) {
+  const el = $(id);
+  if (!el) return;
+  el.scrollIntoView({ behavior: "smooth", block: "start" });
+  const input = el.querySelector("input:not([disabled]), textarea:not([disabled])");
+  if (input) input.focus({ preventScroll: true });
 }
 
 // ====================================================================== protocol
@@ -592,20 +613,55 @@ function protoChanged(rerenderSteps) {
   if (reg && !Core.isRegistered(S.config)) reg.replaceWith(draftRegistrationCard());
 }
 
+/** Registration checklist for a draft protocol: what is required, what is recommended, and the Register button. */
 function draftRegistrationCard() {
+  const p = S.config.protocol;
   const probs = Core.protocolProblems(S.config);
+  const filled = (key) => p[key].filter((x) => x.text.trim()).length;
+  const empty = Object.values(LIST_META).flatMap((m) => p[m.key].filter((x) => !x.text.trim()).map((x) => x.id));
+  const defaults = Core.unchangedDefaults(p);
+  const ICON = { ok: "check", todo: "plus", warn: "warn", opt: "minus" };
+  const item = (state, label, value, target) => h("li", {
+    class: `ck ck-${state}${target ? " link" : ""}`, title: target ? "Go to this section" : null,
+    onclick: target ? () => jumpTo(target) : null,
+  }, icon(ICON[state]), h("span", { class: "ck-label" }, label), h("span", { class: "ck-value" }, value));
+  const [nRQ, nIC, nEC] = [filled("rqs"), filled("include"), filled("exclude")];
+  const ready = !probs.length;
   const el = card("Registration", "shield", [
-    probs.length
-      ? h("ul", { class: "checklist" }, probs.map((x) => h("li", null, icon("warn"), x)))
-      : h("p", { class: "muted" }, "Ready to register. Registering records today’s date; later changes become dated amendments with a reason."),
-  ], {
-    foot: [
-      h("span", { class: "grow hint" }, "Title/abstract and full-text screening stay locked until the protocol is registered."),
-      btn("Register protocol", registerProtocol, "primary", { icon: "shield", disabled: probs.length > 0 || !S.editable }),
-    ],
-  });
+    h("div", { class: `ck-summary${ready ? " ok" : ""}` }, ready ? "Ready to register" : `${plural(probs.length, "item")} left before registering`),
+    h("ul", { class: "ck-list" },
+      item(nRQ ? "ok" : "todo", "Research questions", nRQ ? String(nRQ) : "Required", "proto-rqs"),
+      item(nIC ? "ok" : "todo", "Inclusion criteria", nIC ? String(nIC) : "Required", "proto-ic"),
+      item(nEC ? "ok" : "todo", "Exclusion criteria", nEC ? String(nEC) : "Required", "proto-ec"),
+      empty.length ? item("warn", "Empty items", empty.join(", "), null) : null,
+      item(p.objective.trim() ? "ok" : "opt", "Objective", p.objective.trim() ? "Written" : "Recommended", "proto-review"),
+      nIC + nEC ? item(defaults.length ? "opt" : "ok", "Criteria adapted to this review", defaults.length ? `${defaults.length} still default` : "Done", "proto-ic") : null,
+      item(p.registry ? "ok" : "opt", "External registration", p.registry ? "Recorded" : "Optional", "proto-review")),
+    h("div", { class: "rail-actions" }, btn("Register protocol", registerProtocol, "primary", { icon: "shield", disabled: !ready || !S.editable })),
+    h("p", { class: "rail-note" }, ready
+      ? "Registering records today’s date. Later changes become dated amendments with a reason."
+      : "Title/abstract and full-text screening stay locked until the protocol is registered."),
+  ]);
   el.id = "reg-card";
   return el;
+}
+
+function registeredCard() {
+  const c = S.config;
+  const am = c.protocol.amendments;
+  return card("Registration", "shield", [
+    h("div", { class: "ck-summary ok" }, icon("check"), `Registered ${fmtDate(c.protocol.registeredAt)}`),
+    c.protocol.registry ? h("p", { class: "rail-note" }, c.protocol.registry) : null,
+    am.length
+      ? h("ul", { class: "timeline" }, am.map((a) => h("li", null,
+        h("span", { class: "when" }, fmtDate(a.at)),
+        h("div", null, h("div", null, a.note), a.changes.length ? h("div", { class: "hint" }, a.changes.join(" · ")) : null))))
+      : h("p", { class: "hint" }, "No amendments."),
+    h("div", { class: "rail-actions" },
+      btn("Go to screening", () => switchTab("ta"), "primary", { icon: "right" }),
+      btn("Amend protocol…", startAmendment, null, { icon: "edit", disabled: !S.editable }),
+      btn("Export (Markdown)", exportProtocol, null, { icon: "download" })),
+  ]);
 }
 
 function renumberList(p, prefix) {
@@ -684,20 +740,18 @@ function renderProtocol(main) {
   const registered = Core.isRegistered(c);
   const editable = protocolEditable();
   const usage = criteriaUsage();
-  const page = h("div", { class: "page narrow" });
 
   const status = registered
     ? (S.protoEdit ? pill("Amending", "maybe", "edit") : pill(`Registered ${fmtDate(c.protocol.registeredAt)}`, "inc", "check"))
     : pill("Draft · not registered", "", "edit");
-  page.append(h("div", { class: "page-head" },
+  const { page, col, rail } = stepPage(h("div", { class: "page-head" },
     h("div", null,
       h("h2", null, "Review protocol"),
       h("p", { class: "lead" }, "Write and register the research questions and the eligibility criteria before screening. Every include or exclude decision cites these criteria, so the audit trail matches the protocol.")),
     status));
-  page.append(guidanceStrip("protocol"));
 
   if (S.protoEdit) {
-    page.append(callout("warn", "edit", "Amending the registered protocol",
+    col.append(callout("warn", "edit", "Amending the registered protocol",
       `Reason: ${S.protoEdit.note} — nothing is saved until you save the amendment. Criteria cited by decisions can be reworded, not removed.`,
       [btn("Discard", discardAmendment), btn("Save amendment", saveAmendment, "primary", { icon: "check" })]));
   }
@@ -721,49 +775,34 @@ function renderProtocol(main) {
     registry = h("div", { class: "crit-static" }, p.registry || h("span", { class: "faint" }, "(none)"));
   }
 
-  page.append(card("Review", "book", [
-    field("Title", nameIn),
+  const withId = (id, el) => { el.id = id; return el; };
+  col.append(withId("proto-review", card("Review", "book", [
+    h("div", { class: "grid2 fields" },
+      field("Title", nameIn),
+      field("External registration (optional)", registry, editable ? "PROSPERO, OSF or another registry record, if the protocol is also registered there." : null)),
     field("Objective", objective, editable ? "What the review sets out to answer, in one or two sentences." : null),
-    field("External registration (optional)", registry, editable ? "PROSPERO, OSF or another registry record, if the protocol is also registered there." : null),
-  ]));
-  page.append(card("Research questions", "question", [listEditor("RQ", editable, usage)], { sub: "Required: write your own. RQ1, RQ2… are listed in the report and the review note." }));
+  ])));
+  col.append(withId("proto-rqs", card("Research questions", "question", [listEditor("RQ", editable, usage)], { sub: "Required: write your own. RQ1, RQ2… are listed in the report and the review note." })));
   if (!registered && editable) {
     const empty = ["include", "exclude"].filter((k) => !p[k].length);
     const defaults = Core.unchangedDefaults(p);
     if (empty.length) {
-      page.append(callout("info", "info", empty.length === 2 ? "No eligibility criteria yet" : `No ${empty[0] === "include" ? "inclusion" : "exclusion"} criteria yet`,
+      col.append(callout("info", "info", empty.length === 2 ? "No eligibility criteria yet" : `No ${empty[0] === "include" ? "inclusion" : "exclusion"} criteria yet`,
         "Start from the default criteria (topic, primary study, peer review, language) and adapt them, or write your own.",
         [btn("Add default criteria", insertDefaultCriteria, "primary", { icon: "plus" })]));
     } else if (defaults.length) {
-      page.append(callout("info", "info", `${defaults.join(", ")} ${defaults.length === 1 ? "is a" : "are"} default ${defaults.length === 1 ? "criterion" : "criteria"}`,
+      col.append(callout("info", "info", `${defaults.join(", ")} ${defaults.length === 1 ? "is a" : "are"} default ${defaults.length === 1 ? "criterion" : "criteria"}`,
         "Edit or remove them so they fit your review before registering. PRISMA-P item 8 lists what to consider: study characteristics (population, intervention, setting, study design, time frame) and report characteristics (years, language, publication status)."));
     }
   }
-  page.append(h("div", { class: "grid2", style: "margin-bottom:16px" },
-    card("Inclusion criteria", null, [h("p", { class: "hint" }, "Cited when you include a record (pick every one it meets)."), listEditor("IC", editable, usage)], { cls: "accent-inc" }),
-    card("Exclusion criteria", null, [h("p", { class: "hint" }, "Cited when you exclude. The first one picked is the primary reason in the PRISMA diagram."), listEditor("EC", editable, usage)], { cls: "accent-exc" })));
-  page.append(labelsCard());
+  col.append(h("div", { class: "grid2", style: "margin-bottom:16px" },
+    withId("proto-ic", card("Inclusion criteria", null, [h("p", { class: "hint" }, "Cited when you include a record (pick every one it meets)."), listEditor("IC", editable, usage)], { cls: "accent-inc" })),
+    withId("proto-ec", card("Exclusion criteria", null, [h("p", { class: "hint" }, "Cited when you exclude. The first one picked is the primary reason in the PRISMA diagram."), listEditor("EC", editable, usage)], { cls: "accent-exc" }))));
+  col.append(labelsCard());
 
-  if (!registered) {
-    page.append(draftRegistrationCard());
-  } else if (!S.protoEdit) {
-    const am = c.protocol.amendments;
-    page.append(card("Registration", "shield", [
-      h("p", null, h("b", null, `Registered ${fmtDate(c.protocol.registeredAt)}`), c.protocol.registry ? ` · ${c.protocol.registry}` : ""),
-      am.length
-        ? h("ul", { class: "timeline" }, am.map((a) => h("li", null,
-          h("span", { class: "when" }, fmtDate(a.at)),
-          h("div", null, h("div", null, a.note), a.changes.length ? h("div", { class: "hint" }, a.changes.join(" · ")) : null))))
-        : h("p", { class: "hint" }, "No amendments."),
-    ], {
-      foot: [
-        h("span", { class: "grow" }),
-        btn("Export (Markdown)", exportProtocol, null, { icon: "download" }),
-        btn("Amend protocol…", startAmendment, null, { icon: "edit", disabled: !S.editable }),
-        btn("Go to screening", () => switchTab("ta"), "primary", { icon: "right" }),
-      ],
-    }));
-  }
+  if (!registered) rail.append(draftRegistrationCard());
+  else if (!S.protoEdit) rail.append(registeredCard());
+  rail.append(guidanceCard("protocol"));
   main.append(page);
   autosizeAll(page);
 }
@@ -1057,16 +1096,14 @@ function renderSources(main) {
   const c = S.config;
   const f = S.flow;
   const m = f.main;
-  const page = h("div", { class: "page" });
-  page.append(h("div", { class: "page-head" }, h("div", null,
+  const { page, col, rail } = stepPage(h("div", { class: "page-head" }, h("div", null,
     h("h2", null, "Sources"),
     h("p", { class: "lead" }, "Where each record came from (PRISMA “Identification”). Record the hit count and the search string of every database so the report can show them."))));
-  page.append(guidanceStrip("sources"));
-  page.append(statCards());
+  col.append(statCards());
 
   const unassigned = S.records.filter((r) => Core.effectiveSources(r).includes(Core.UNASSIGNED)).length;
   if (unassigned) {
-    page.append(callout("warn", "warn", `${plural(unassigned, "record")} ${unassigned === 1 ? "has" : "have"} no source`,
+    col.append(callout("warn", "warn", `${plural(unassigned, "record")} ${unassigned === 1 ? "has" : "have"} no source`,
       c.sourceMode === "subcollection"
         ? "They sit directly in the review collection, not in a source subcollection. Move them into one subcollection per database, or, if they all came from one search, treat the collection as one search."
         : "Their “Library Catalog” field is empty. Fill it in Zotero, or choose another way to attribute sources.",
@@ -1090,17 +1127,19 @@ function renderSources(main) {
     checked: c.includeSubcollections, label: "Include items in subcollections", disabled: !S.editable,
     onChange: (v) => { c.includeSubcollections = v; scheduleSave(); reload().catch(fail); },
   });
-  page.append(h("div", { class: "grid2", style: "margin-bottom:16px" },
+  col.append(h("div", { class: "grid2", style: "margin-bottom:16px" },
     card("Where records come from", "database", [
       field("Source attribution", modeDD, MODE_HINT[c.sourceMode]),
       c.sourceMode === "single" ? field("Database name", singleIn, "Shown as the source in the PRISMA diagram.") : null,
       c.collectionKey && c.sourceMode !== "subcollection" ? subToggle : null,
     ]),
-    card("Where decisions are stored", "zotero", [
-      h("p", { class: "muted" }, "Each decision is a tag on the Zotero item, so it syncs and can be filtered in the tag selector:"),
-      h("p", { class: "row" }, h("code", null, `${Core.tagPrefix(c.code)}ta=include`), h("code", null, `${Core.tagPrefix(c.code)}ft-reason=EC2`)),
-      h("p", { class: "hint" }, "To move one item to another source, add the tag ", h("code", null, `${Core.tagPrefix(c.code)}src=<Source name>`), "."),
-    ])));
+    card("Removed before screening", "layers", [
+      h("table", { class: "data" }, h("tbody", null,
+        h("tr", null, h("td", null, "Duplicates merged in Zotero (item in two or more sources)"), h("td", { class: "num" }, String(m.duplicatesMerged))),
+        h("tr", null, h("td", null, "Duplicates tagged in Deduplication"), h("td", { class: "num" }, String(m.duplicatesTagged))),
+        h("tr", null, h("td", null, "Marked ineligible by automation tools"), h("td", { class: "num" }, String(m.automation))),
+        h("tr", null, h("td", null, "Removed for other reasons"), h("td", { class: "num" }, String(m.otherRemoved))))),
+    ], { bodyStyle: "padding:4px 0" })));
 
   // sources table
   const counts = new Map();
@@ -1141,7 +1180,7 @@ function renderSources(main) {
       tbody.append(h("tr", { class: "query-row" }, h("td", { colspan: "6" }, q)));
     }
   }
-  page.append(card("Sources", "layers", [
+  col.append(card("Sources", "layers", [
     h("table", { class: "data" },
       h("thead", null, h("tr", null, h("th", null, "Source"), h("th", null, "Type"), h("th", { class: "num" }, "In Zotero"),
         h("th", { class: "num" }, "Reported by search"), h("th", null, "Searched on"), h("th", null, ""))),
@@ -1151,28 +1190,43 @@ function renderSources(main) {
     foot: [h("span", { class: "hint" }, "Databases and registers go through title/abstract screening. Websites, organisations and citation searching go straight to full-text retrieval, as in the PRISMA 2020 template. An item in two source subcollections counts as two records identified and one duplicate removed.")],
   }));
 
-  page.append(card("Removed before screening", "layers", [
-    h("table", { class: "data" }, h("tbody", null,
-      h("tr", null, h("td", null, "Duplicates merged in Zotero (item in two or more sources)"), h("td", { class: "num" }, String(m.duplicatesMerged))),
-      h("tr", null, h("td", null, "Duplicates tagged in Deduplication"), h("td", { class: "num" }, String(m.duplicatesTagged))),
-      h("tr", null, h("td", null, "Marked ineligible by automation tools"), h("td", { class: "num" }, String(m.automation))),
-      h("tr", null, h("td", null, "Removed for other reasons"), h("td", { class: "num" }, String(m.otherRemoved))))),
-  ], { bodyStyle: "padding:4px 0" }));
+  rail.append(searchDocCard([...counts.keys()]), guidanceCard("sources"),
+    card("Where decisions are stored", "zotero", [
+      h("p", { class: "rail-note" }, "Each decision is a tag on the Zotero item, so it syncs and can be filtered in the tag selector:"),
+      h("p", { class: "row wrap" }, h("code", null, `${Core.tagPrefix(c.code)}ta=include`), h("code", null, `${Core.tagPrefix(c.code)}ft-reason=EC2`)),
+      h("p", { class: "hint" }, "To move one item to another source, add the tag ", h("code", null, `${Core.tagPrefix(c.code)}src=<Source name>`), "."),
+    ]));
   main.append(page);
+}
+
+/** PRISMA 2020 items 6 and 7, per source: hit count, search date and full search string recorded? */
+function searchDocCard(names) {
+  const rows = names.filter((n) => n !== Core.UNASSIGNED).sort((a, b) => a.localeCompare(b)).map((name) => {
+    const cfg = S.config.sources[name] || {};
+    const parts = [["Hits", cfg.reported != null], ["Date", !!cfg.date], ["Search string", !!(cfg.query || "").trim()]];
+    return { name, parts, done: parts.every((x) => x[1]) };
+  });
+  const done = rows.filter((r) => r.done).length;
+  return card("Search documentation", "search", [
+    h("p", { class: "rail-note" }, "PRISMA 2020 asks for the date each source was last searched (item 6) and its full search strategy (item 7). Fill them in the Sources table."),
+    rows.length
+      ? h("ul", { class: "doc-list" }, rows.map((r) => h("li", { class: r.done ? "done" : null },
+        h("span", { class: "doc-name", title: r.name }, r.name),
+        h("span", { class: "doc-parts" }, r.parts.map(([label, ok]) => h("span", { class: `doc-part${ok ? " ok" : ""}`, title: `${label}: ${ok ? "recorded" : "missing"}` }, icon(ok ? "check" : "minus"), label))))))
+      : h("p", { class: "muted" }, "No sources yet."),
+  ], { right: rows.length ? pill(`${done}/${rows.length}`, done === rows.length ? "inc" : "maybe") : null });
 }
 
 // ====================================================================== dedup
 
 function renderDedup(main) {
-  const page = h("div", { class: "page" });
-  main.append(page);
   const c = S.config;
   const m = S.flow.main;
   const tagged = S.records.filter((r) => r.decision.dup);
   const dupOnMerged = tagged.filter((r) => r.replaces.length);
   const uncounted = S.records.reduce((n, r) => n + (r.uncountedMerges || []).length, 0);
 
-  page.append(h("div", { class: "page-head" },
+  const { page, col, rail } = stepPage(h("div", { class: "page-head" },
     h("div", null,
       h("h2", null, "Deduplication"),
       h("p", { class: "lead" },
@@ -1180,18 +1234,18 @@ function renderDedup(main) {
     h("div", { class: "row" },
       btn("Open Zotero’s Duplicate Items", openZoteroDuplicates, null, { icon: "zotero" }),
       btn("Find duplicates", scanDuplicates, "primary", { icon: "search", busy: true }))));
-  page.append(guidanceStrip("dedup"));
+  main.append(page);
 
   const stat = (label, value, sub, cls) => h("div", { class: `stat${cls ? ` ${cls}` : ""}` },
     h("div", { class: "stat-label" }, label), h("div", { class: "stat-value" }, String(value)), h("div", { class: "stat-sub" }, sub));
-  page.append(h("div", { class: "stats four" },
+  col.append(h("div", { class: "stats four" },
     stat("Duplicates removed", m.duplicates, "in the PRISMA diagram", "maybe"),
     stat("Merged copies", m.mergedCopies, "merged here or in Zotero"),
     stat("Tagged duplicates", m.duplicatesTagged, "kept as separate items"),
     stat("Records left", m.screened, "go to title/abstract screening")));
 
   if (uncounted) {
-    page.append(callout("warn", "warn", `${plural(uncounted, "merge")} not counted`,
+    col.append(callout("warn", "warn", `${plural(uncounted, "merge")} not counted`,
       "These records were merged in Zotero, but the merged-away copies are no longer in the trash, so the plugin cannot tell whether they came from this review’s searches. Count them if they did.",
       [btn("Count them as duplicates", async () => {
         const n = Core.countUncountedMerges(c, S.records);
@@ -1203,7 +1257,7 @@ function renderDedup(main) {
       }, null, { disabled: !S.editable })]));
   }
   if (dupOnMerged.length) {
-    page.append(callout("warn", "warn", `${plural(dupOnMerged.length, "merged record")} still carry the duplicate tag`,
+    col.append(callout("warn", "warn", `${plural(dupOnMerged.length, "merged record")} still carry the duplicate tag`,
       "They were tagged as duplicates and then merged in Zotero, so the kept item inherited the tag and is left out of screening. Clear the tag to screen them.",
       [btn("Clear the tag", async () => { if (await decide(dupOnMerged.map((r) => r.id), { dup: false })) renderTab(); }, null, { disabled: !S.editable })]));
   }
@@ -1222,18 +1276,27 @@ function renderDedup(main) {
       ? h("p", { class: "hint" }, `${plural(c.notDuplicates.length, "set")} marked “not duplicates” ${c.notDuplicates.length === 1 ? "is" : "are"} hidden. `,
         h("a", { href: "#", onclick: (e) => { e.preventDefault(); c.notDuplicates = []; scheduleSave(); scanDuplicates(); } }, "Show them again"))
       : null;
-    page.append(card(groups.length ? `${plural(groups.length, "group")} found` : "No duplicates found", "layers",
+    col.append(card(groups.length ? `${plural(groups.length, "group")} found` : "No duplicates found", "layers",
       groups.length
         ? [h("p", { class: "hint" }, "Pick the record to keep in each group: Zotero moves the others’ notes, attachments, tags and collections onto it and puts them in the trash. The default is the most complete record (DOI, abstract, file, then the earliest added). Untick a group to leave it, or mark it “not duplicates” so it stops coming back."), list, hidden]
         : [h("p", { class: "muted" }, "Nothing to merge."), hidden],
       { right: groups.length ? h("div", { class: "row" }, btn("All", () => { S.dedup.skip.clear(); renderTab(); }, "sm"), btn("None", () => { groups.forEach((g, i) => S.dedup.skip.add(i)); renderTab(); }, "sm"), mergeAll) : null }));
+  } else {
+    col.append(card("Duplicate groups", "layers", h("div", { class: "empty-card" },
+      icon("search"),
+      h("b", null, "Not scanned yet"),
+      h("p", { class: "muted" }, `Find duplicates compares the ${plural(S.records.length, "record")} in this review and lists each group found. Nothing changes in Zotero until you merge.`),
+      btn("Find duplicates", scanDuplicates, "primary", { icon: "search", busy: true }))));
   }
 
-  page.append(card("Merging in Zotero instead", "zotero", h("ol", { class: "steps-list" },
+  rail.append(guidanceCard("dedup"), card("How duplicates are matched", "search", h("ul", { class: "rail-list" },
+    h("li", null, h("b", null, "Zotero"), " (as in Duplicate Items): the same DOI or ISBN, or the same title with publication years at most one apart and at least one author with the same last name and first initial."),
+    h("li", null, h("b", null, "This plugin"), " adds: the same DOI or PubMed ID, or the same title with years at most one apart. Records with different DOIs stay apart (a preprint and its journal version)."),
+    h("li", null, "Zotero merges only items of the same type. When a match mixes types (a book and an article), tag the copy as a duplicate instead."))));
+  rail.append(card("Merging in Zotero instead", "zotero", h("ol", { class: "steps-list" },
     h("li", null, "Click ", h("b", null, "Open Zotero’s Duplicate Items"), ". It lists duplicates across the whole library, not only this review."),
     h("li", null, "Select a set, choose the master item and the field versions to keep, then click ", h("b", null, "Merge"), "."),
-    h("li", null, "Come back here and click ", h("b", null, "Reload"), " in the banner (or press F5): each merged-away copy is counted as a duplicate. The plugin has to see the copies while they are in the Zotero trash, which Zotero empties after 30 days by default.")),
-  { sub: "Same result, Zotero’s own interface" }));
+    h("li", null, "Come back here and click ", h("b", null, "Reload"), " in the banner (or press F5): each merged-away copy is counted as a duplicate. The plugin has to see the copies while they are in the Zotero trash, which Zotero empties after 30 days by default."))));
 
   if (tagged.length) {
     const untagAll = btn("Un-tag all", async () => {
@@ -1247,7 +1310,7 @@ function renderDedup(main) {
         h("td", { class: "small muted" }, r.doi || ""),
         h("td", { class: "num" }, btn("Un-tag", async () => { if (await decide([r.id], { dup: false })) renderTab(); }, "sm", { disabled: !S.editable }))));
     }
-    page.append(card(`Tagged as duplicate, not merged (${tagged.length})`, "copy",
+    col.append(card(`Tagged as duplicate, not merged (${tagged.length})`, "copy",
       [h("p", { class: "hint", style: "padding:0 18px" }, "Older method: both items stay in Zotero and the copy carries the tag ", h("code", null, `${Core.tagPrefix(c.code)}dup`), ". Still counted as duplicates; merging is cleaner."),
         h("table", { class: "data" }, tbody)],
       { right: untagAll, bodyStyle: "padding:8px 0" }));
@@ -1968,22 +2031,30 @@ function renderDetail(stage) {
       iconBtn("right", "Next (J)", () => move(stage, +1), { disabled: idx < 0 || idx >= v.order.length - 1 }),
       menuButton(iconBtn("more", "More actions"), () => moreItems(stage, r))));
 
-  const content = h("div", { class: "dcontent" });
-  append(content,
-    pk ? renderPicker(stage) : verdictBox(stage, r),
-    d.conflicts.length ? callout("warn", "warn", "Conflicting tags", `Two values for: ${d.conflicts.join(", ")}. Deciding again fixes it.`) : null,
-    h("h2", { class: "art-title" }, highlighted(r.title || "(untitled)")),
-    r.creators ? h("div", { class: "art-authors" }, r.creators) : null,
-    h("div", { class: "art-meta" }, [r.venue, r.year, r.itemType].filter(Boolean).join(" · ")),
-    h("div", { class: "chips" },
-      Core.effectiveSources(r).map((s) => h("span", { class: "chip", title: "Source" }, icon("database"), s)),
-      r.doi ? h("button", { type: "button", class: "chip", title: "Open DOI", onclick: () => Zotero.launchURL(`https://doi.org/${r.doi}`) }, icon("external"), `DOI ${r.doi}`) : null,
-      r.pmid ? h("span", { class: "chip" }, `PMID ${r.pmid}`) : null,
-      h("button", { type: "button", class: "chip", onclick: () => showInZotero(r.id) }, icon("zotero"), "Show in Zotero")),
-    tagBox(stage, r, ro),
-    stage === "ft" ? fullTextBlock(stage, r) : null,
-    h("div", { class: "section-label" }, "Abstract"),
-    r.abstract ? h("div", { class: "abstract" }, highlighted(r.abstract)) : h("p", { class: "faint" }, "No abstract in Zotero."));
+  // Wide panes: the article on the left, decision, full text and tags on the right. Narrow panes
+  // keep one column (decision, article head, tags, full text, abstract) through CSS order.
+  const verdict = pk ? renderPicker(stage) : verdictBox(stage, r);
+  const content = h("div", { class: "dcontent" },
+    h("div", { class: "dmain" },
+      h("div", { class: "d-head" },
+        h("h2", { class: "art-title" }, highlighted(r.title || "(untitled)")),
+        r.creators ? h("div", { class: "art-authors" }, r.creators) : null,
+        h("div", { class: "art-meta" }, [r.venue, r.year, r.itemType].filter(Boolean).join(" · ")),
+        h("div", { class: "chips" },
+          Core.effectiveSources(r).map((s) => h("span", { class: "chip", title: "Source" }, icon("database"), s)),
+          r.doi ? h("button", { type: "button", class: "chip", title: "Open DOI", onclick: () => Zotero.launchURL(`https://doi.org/${r.doi}`) }, icon("external"), `DOI ${r.doi}`) : null,
+          r.pmid ? h("span", { class: "chip" }, `PMID ${r.pmid}`) : null,
+          h("button", { type: "button", class: "chip", onclick: () => showInZotero(r.id) }, icon("zotero"), "Show in Zotero"))),
+      h("div", { class: "d-abstract" },
+        h("div", { class: "section-label" }, "Abstract"),
+        r.abstract ? h("div", { class: "abstract" }, highlighted(r.abstract)) : h("p", { class: "faint" }, "No abstract in Zotero."))),
+    h("div", { class: "dside" },
+      h("div", { class: "d-decision" },
+        h("div", { class: "section-label wide-only" }, "Decision"),
+        verdict || h("p", { class: "hint wide-only undecided-hint" }, `Undecided. ${st.buttons.map((val) => `${DEC[val].key} ${DEC[val].label.toLowerCase()}`).join(" · ")}. Include and exclude ask for the criteria.`),
+        d.conflicts.length ? callout("warn", "warn", "Conflicting tags", `Two values for: ${d.conflicts.join(", ")}. Deciding again fixes it.`) : null),
+      stage === "ft" ? h("div", { class: "d-ft" }, h("div", { class: "section-label wide-only" }, "Full text"), fullTextBlock(stage, r)) : null,
+      h("div", { class: "d-tags" }, tagBox(stage, r, ro))));
   pane.append(bar, content);
 }
 
@@ -2156,13 +2227,12 @@ function exportRow(iconName, title, desc, fn) {
 function renderReport(main) {
   const flow = S.flow;
   const c = S.config;
-  const page = h("div", { class: "page", style: "max-width:1500px" });
+  const page = h("div", { class: "page" });
   page.append(h("div", { class: "page-head" },
     h("div", null,
       h("h2", null, "PRISMA 2020 report"),
       h("p", { class: "lead" }, "The flow diagram follows your decisions live. Export it with the decision log and the protocol for the methods section and the supplementary material.")),
     flow.complete ? pill("Complete", "inc", "check") : pill(plural(flow.warnings.length, "open item"), "maybe", "warn")));
-  page.append(guidanceStrip("report"));
 
   const wrap = h("div", { class: "diagram-wrap" });
   const svgDoc = new DOMParser().parseFromString(currentSVG(), "image/svg+xml");
@@ -2182,16 +2252,16 @@ function renderReport(main) {
     ? h("table", { class: "data" }, h("tbody", null, rows.map((x) => h("tr", null, h("td", null, x.reason), h("td", { class: "num" }, String(x.n))))))
     : h("p", { class: "muted", style: "padding:0 18px" }, empty));
   const ftRows = m.excludedReasons.concat(flow.other.excludedReasons.map((x) => ({ reason: `${x.reason} (other methods)`, n: x.n })));
-  const left = h("div", null, diagram,
-    h("div", { class: "grid2" },
-      card("Counts", "layers", h("table", { class: "data" }, h("tbody", null, Core.flowSummaryLines(flow).map((l) => {
-        const i = l.indexOf(":");
-        return h("tr", null, h("td", null, l.slice(0, i)), h("td", { class: "num" }, l.slice(i + 1).trim()));
-      }))), { bodyStyle: "padding:6px 0" }),
-      h("div", null,
-        card("Full-text exclusions by primary reason", "x", reasonTable(ftRows, "None yet."), { bodyStyle: "padding:6px 0" }),
-        card("Title/abstract exclusions by primary reason", "x", reasonTable(m.taExcludedReasons || [], "None yet."), { bodyStyle: "padding:6px 0" }))),
-    labelReportCard(flow.labels));
+  // Wide windows: diagram | counts and reasons | status and exports. Narrower: the counts go under the diagram.
+  const colA = h("div", { class: "report-a" }, diagram, labelReportCard(flow.labels));
+  const colB = h("div", { class: "report-b" },
+    card("Counts", "layers", h("table", { class: "data" }, h("tbody", null, Core.flowSummaryLines(flow).map((l) => {
+      const i = l.indexOf(":");
+      return h("tr", null, h("td", null, l.slice(0, i)), h("td", { class: "num" }, l.slice(i + 1).trim()));
+    }))), { bodyStyle: "padding:6px 0" }),
+    h("div", null,
+      card("Full-text exclusions by primary reason", "x", reasonTable(ftRows, "None yet."), { bodyStyle: "padding:6px 0" }),
+      card("Title/abstract exclusions by primary reason", "x", reasonTable(m.taExcludedReasons || [], "None yet."), { bodyStyle: "padding:6px 0" })));
 
   const status = flow.complete
     ? callout("ok", "check", "Pipeline complete", "Every record has a final decision with a reason. The diagram is final.")
@@ -2214,7 +2284,7 @@ function renderReport(main) {
       c.protocol.amendments.length ? ` · ${plural(c.protocol.amendments.length, "amendment")}` : ""),
     h("ul", { class: "rq-list", style: "padding:0" }, c.protocol.rqs.map((x) => h("li", null, h("b", null, x.id), h("span", null, x.text)))),
   ], { right: btn("Open", () => switchTab("protocol"), "sm") });
-  page.append(h("div", { class: "report" }, left, h("div", null, status, exports, proto)));
+  page.append(h("div", { class: "report" }, h("div", { class: "report-left" }, colA, colB), h("div", { class: "report-c" }, status, exports, proto, guidanceCard("report"))));
   main.append(page);
 }
 

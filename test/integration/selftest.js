@@ -201,6 +201,30 @@ async function run() {
   ok("report step shows an SVG diagram", !!rw.document.querySelector(".diagram-wrap svg"));
   ok("no native <select> left in the window", rw.document.querySelectorAll("select").length === 0);
 
+  // full-window layout: the window opens at the screen's working area (headless Zotero ignores maximize());
+  // wide windows get a side rail and a two-column record pane, narrow ones fall back to one column
+  ok("window opens at the screen's working area", rw.outerWidth >= rw.screen.availWidth - 2 && rw.outerHeight >= rw.screen.availHeight - 2,
+    `${rw.outerWidth}x${rw.outerHeight} of ${rw.screen.availWidth}x${rw.screen.availHeight}`);
+  {
+    const box = (sel) => rw.document.querySelector(sel).getBoundingClientRect();
+    const layout = {};
+    const at = async (w, hh, tab) => { rw.resizeTo(w, hh); await Zotero.Promise.delay(400); step(tab); await Zotero.Promise.delay(400); };
+    await at(1916, 1040, "protocol");
+    layout.wideRail = box(".page-rail").left >= box(".page-main").right;
+    await at(1916, 1040, "ta");
+    const det = rw.document.getElementById("detail-ta");
+    layout.wideSplit = box("#detail-ta .dside").left >= box("#detail-ta .dmain").right;
+    layout.noSidewaysScroll = det.scrollWidth <= det.clientWidth;
+    await at(1100, 760, "protocol");
+    layout.narrowRail = box(".page-rail").top >= box(".page-main").bottom;
+    await at(1100, 760, "ta");
+    layout.narrowOrder = box("#detail-ta .d-tags").top > box("#detail-ta .d-head").top && box("#detail-ta .d-abstract").top > box("#detail-ta .d-tags").top;
+    ok("wide window: side rail, record pane in two columns, no sideways scroll", layout.wideRail && layout.wideSplit && layout.noSidewaysScroll, layout);
+    ok("narrow window: rail under the main column, record pane in one column", layout.narrowRail && layout.narrowOrder, layout);
+    rw.resizeTo(rw.screen.availWidth, rw.screen.availHeight);
+    await Zotero.Promise.delay(300);
+  }
+
   // PRISMA guidance: a strip or sidebar block on every step, and the top-bar menu opens official pages
   const launched = [];
   const realLaunch = Zotero.launchURL;

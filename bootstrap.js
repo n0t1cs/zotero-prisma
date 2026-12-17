@@ -168,7 +168,10 @@ function openReview(window, libraryID, collectionKey) {
     }
   }
   const win = window || Zotero.getMainWindow();
-  return win.openDialog(REVIEW_URL, "", "chrome,resizable,centerscreen,dialog=no,width=1280,height=860",
+  // Open at the screen's working area; the window maximizes itself on load (review.js).
+  const width = Math.max(1100, win.screen.availWidth || 1280);
+  const height = Math.max(700, win.screen.availHeight || 860);
+  return win.openDialog(REVIEW_URL, "", `chrome,resizable,centerscreen,dialog=no,width=${width},height=${height}`,
     { libraryID, collectionKey: collectionKey || null });
 }
 

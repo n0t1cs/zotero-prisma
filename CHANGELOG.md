@@ -2,6 +2,11 @@
 
 All notable changes are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.3.1] - 2026-12-17
+
+### Changed
+- The review window opens maximized and uses the full width. Protocol, Sources and Deduplication get a side panel: a registration checklist that jumps to the missing section, per-source search documentation (date, search string, hit count; PRISMA 2020 items 6–7), the duplicate-matching rules, and the PRISMA guidance links. While screening on a wide window, the abstract sits beside the decision, full-text and research-question/label panel. The report shows diagram, counts and exports in three columns.
+
 ## [0.3.0] - 2026-12-17
 
 ### Added
@@ -40,6 +45,7 @@ All notable changes are listed here. Versions follow [Semantic Versioning](https
 ### Added
 - First version: sources from subcollections or the Library Catalog field, deduplication (DOI, PMID, title + year), title/abstract and full-text screening, PRISMA 2020 flow diagram (SVG), decision log CSV, counts JSON, review note.
 
+[0.3.1]: https://github.com/n0t1cs/zotero-prisma/releases/tag/v0.3.1
 [0.3.0]: https://github.com/n0t1cs/zotero-prisma/releases/tag/v0.3.0
 [0.2.0]: https://github.com/n0t1cs/zotero-prisma/releases/tag/v0.2.0
 [0.1.0]: https://github.com/n0t1cs/zotero-prisma/commits/main

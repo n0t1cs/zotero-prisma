@@ -7,9 +7,11 @@ Runs a PRISMA 2020 systematic-review pipeline on a Zotero **collection** or a wh
 
 registered protocol (research questions, inclusion/exclusion criteria) → identification (counts per source) → deduplication → title/abstract screening → full-text retrieval and eligibility → PRISMA 2020 flow diagram (SVG/PNG) and exports. Every include and exclude cites the protocol criteria.
 
-Tested against Zotero 10.0.11: 22 unit tests, a 69-check integration test that runs inside a real, headless Zotero, and an update-without-restart test.
+Tested against Zotero 10.0.11: 22 unit tests, a 72-check integration test that runs inside a real, headless Zotero, and an update-without-restart test.
 
 ![Title/abstract screening: filters, record list, and the record with the criteria it cites](docs/screenshots/3-ta-screening.png)
+
+The review window opens maximized. Every step uses the full width: the main column plus a side panel (registration checklist, search documentation, duplicate-matching rules, PRISMA guidance); while screening, the record's abstract sits beside its decision, research questions and labels. On windows narrower than about 1600 px the record pane falls back to one column, and below about 1180 px the side panel moves under the main column.
 
 | | |
 |---|---|
