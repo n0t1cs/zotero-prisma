@@ -7,7 +7,7 @@ Runs a PRISMA 2020 systematic-review pipeline on a Zotero **collection** or a wh
 
 registered protocol (research questions, inclusion/exclusion criteria) → identification (counts per source) → deduplication → title/abstract screening → full-text retrieval and eligibility → PRISMA 2020 flow diagram (SVG/PNG) and exports. Every include and exclude cites the protocol criteria.
 
-Tested against Zotero 10.0.11: 19 unit tests, a 44-check integration test that runs inside a real, headless Zotero, and an update-without-restart test.
+Tested against Zotero 10.0.11: 20 unit tests, a 55-check integration test that runs inside a real, headless Zotero, and an update-without-restart test.
 
 ![Title/abstract screening: filters, record list, and the record with the criteria it cites](docs/screenshots/3-ta-screening.png)
 
@@ -15,6 +15,7 @@ Tested against Zotero 10.0.11: 19 unit tests, a 44-check integration test that r
 |---|---|
 | ![Protocol step with research questions and criteria](docs/screenshots/1-protocol.png) | ![Include picker: tick the inclusion criteria the record meets](docs/screenshots/2-ta-include-reasons.png) |
 | ![PRISMA 2020 flow diagram and exports](docs/screenshots/5-report.png) | ![Sources step with a dropdown open](docs/screenshots/4-dropdown.png) |
+| ![Full text filtered by a label; the record shows which research questions it answers and its labels](docs/screenshots/6-labels.png) | |
 
 <sub>Screenshots use fictional demo records.</sub>
 
@@ -48,7 +49,8 @@ Each direct subcollection is one **source**, and its name is the source name. De
 | 3 · Deduplication | *Find duplicates* → review groups → *Tag N duplicates* |
 | 4 · Title/abstract | Locked until the protocol is registered. Three panes: filters (decision, criterion, source, keywords) · list · record. `I` / `E` (or `R`) open the criteria picker; `1–9` tick criteria, `Enter` confirms. `M` maybe, `U` undecided, `J`/`K` next/previous, `Ctrl+Z` undo |
 | 5 · Full text | Same, plus not retrieved (`N`), `O` opens the PDF in a separate reader window, *Find available PDFs*, and a *Study ID* that links several reports to one study |
-| 6 · PRISMA report | Live diagram, open items, exports: SVG/PNG, decision log CSV (criterion IDs and texts), protocol Markdown, counts JSON, summary in the review note |
+| Both screening steps | **Answers**: tick the research questions a record answers. **Labels**: tick topic labels, or type a new one (`L`, then `Enter`). The sidebar filters by research question, by "none marked yet" and by label |
+| 6 · PRISMA report | Live diagram, open items, included reports per research question and per label, exports: SVG/PNG, decision log CSV (criterion IDs and texts, research questions, labels), protocol Markdown, counts JSON, summary in the review note |
 
 Other entry points:
 
@@ -67,7 +69,7 @@ The item context menu asks for the criterion (one, from a list) for include/excl
 | Per-item decisions | Tags `prisma:<code>:<field>` | They sync, you can filter on them in the tag selector and saved searches, they survive uninstalling the plugin, and one item can sit in several reviews |
 | Review config | A standalone note in the review collection (JSON block under `PRISMA-REVIEW-CONFIG v1`) plus a readable summary | It syncs with the library; don't edit the JSON block by hand |
 
-Tag fields: `dup`, `auto` (removed by automation tools), `removed` (removed for other reasons), `ta=include|exclude|maybe`, `ta-reason=IC1,IC3`, `ft=include|exclude|maybe|not-retrieved`, `ft-reason=EC2`, `study=…`, `src=…` (overrides an item's source).
+Tag fields: `dup`, `auto` (removed by automation tools), `removed` (removed for other reasons), `ta=include|exclude|maybe`, `ta-reason=IC1,IC3`, `ft=include|exclude|maybe|not-retrieved`, `ft-reason=EC2`, `study=…`, `src=…` (overrides an item's source), `rq=RQ1` and `label=…` (several per item allowed).
 
 Reasons are protocol criterion IDs, comma-separated, primary first. The ID stays stable when a criterion is reworded, so tags never go stale. An include must cite inclusion criteria and an exclude must cite exclusion criteria. Missing, unknown or wrong-kind reasons are listed as open items, and the pipeline does not count as complete until they are fixed. Free-text reasons written by v0.1 are still read, and flagged as "not in the protocol".
 
@@ -109,6 +111,12 @@ The window links to these from the **PRISMA guidance** menu (top right) and from
 | Extensions and translations | [extensions](https://www.prisma-statement.org/extensions) · [translations](https://www.prisma-statement.org/translations) |
 | EQUATOR Network entry | [equator-network.org/reporting-guidelines/prisma](https://www.equator-network.org/reporting-guidelines/prisma/) |
 | Protocol registration | [OSF Registries](https://osf.io/registries) (any field) · [PROSPERO](https://www.crd.york.ac.uk/prospero/) (reviews with a health-related outcome) |
+
+## Labels and research questions per paper
+
+Labels organise papers by topic: method, setting, outcome, anything useful for the synthesis. Define them on the Protocol step (**Labels** card) or type one while screening; either way they are not part of the registered protocol, so adding, renaming or removing one needs no amendment. Renaming or removing a label retags the records that carry it. On each record you also tick which research questions (RQ1, RQ2…) it answers.
+
+Neither affects the PRISMA counts. The report shows, per research question and per label, the included reports (full-text includes) and every record marked, plus how many included reports answer no research question. Labels added by hand in Zotero as `prisma:<code>:label=…` tags join the list on the next reload.
 
 ## Default eligibility criteria
 

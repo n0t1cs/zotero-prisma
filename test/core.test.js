@@ -371,3 +371,58 @@ test("PRISMA guidance links", () => {
   }
 });
 
+
+test("labels: tags, edits, sync, summary, CSV", () => {
+  // parsing: several rq= and label= tags; invalid RQ IDs ignored
+  const d = C.parseDecision([P("sr", "rq=RQ2"), P("sr", "rq=RQ1"), P("sr", "rq=RQ2"), P("sr", "rq=foo"),
+    P("sr", "label=Indoor  navigation"), P("sr", "label=Datasets")], "sr");
+  assert.deepEqual(d.rqs, ["RQ2", "RQ1"]);
+  assert.deepEqual(d.labels, ["Indoor navigation", "Datasets"]);
+  assert.deepEqual(d.conflicts, [], "several values are not a conflict");
+
+  // edits: add one, remove one, set the whole list
+  const tags = [P("sr", "rq=RQ1"), P("sr", "label=Datasets"), P("sr", "ta=include")];
+  assert.deepEqual(C.tagEdits(tags, "sr", "rq+", "RQ2"), { remove: [], add: [P("sr", "rq=RQ2")] });
+  assert.deepEqual(C.tagEdits(tags, "sr", "rq+", "RQ1"), { remove: [], add: [] }, "already there");
+  assert.deepEqual(C.tagEdits(tags, "sr", "label-", "Datasets"), { remove: [P("sr", "label=Datasets")], add: [] });
+  assert.deepEqual(C.tagEdits(tags, "sr", "label+", "  Field   trials "), { remove: [], add: [P("sr", "label=Field trials")] });
+  assert.deepEqual(C.tagEdits(tags, "sr", "rq", ["RQ3"]), { remove: [P("sr", "rq=RQ1")], add: [P("sr", "rq=RQ3")] });
+  assert.deepEqual(C.tagEdits(tags, "sr", "label", []), { remove: [P("sr", "label=Datasets")], add: [] });
+  assert.throws(() => C.tagEdits(tags, "sr", "rq+", "Q1"), /Invalid research question/);
+  // labels match regardless of letter case
+  assert.deepEqual(C.tagEdits(tags, "sr", "label+", "datasets"), { remove: [], add: [] });
+  assert.deepEqual(C.tagEdits(tags, "sr", "label-", "DATASETS"), { remove: [P("sr", "label=Datasets")], add: [] });
+
+  // config: labels cleaned and de-duplicated; labels used on items are added
+  const config = C.normalizeConfig({
+    code: "sr", name: "x", labels: [" Datasets ", "datasets", "", "Indoor navigation"],
+    protocol: { rqs: [{ id: "RQ1", text: "Which sensors?" }, { id: "RQ2", text: "How evaluated?" }], include: [{ id: "IC1", text: "a" }], exclude: [{ id: "EC1", text: "b" }], registeredAt: "2026-12-17T00:00:00Z" },
+  });
+  assert.deepEqual(config.labels, ["Datasets", "Indoor navigation"]);
+  const recs = [
+    rec(1, ["Scopus"], [P("sr", "ta=include"), P("sr", "ft=include"), P("sr", "rq=RQ1"), P("sr", "label=Datasets")]),
+    rec(2, ["Scopus"], [P("sr", "ta=include"), P("sr", "ft=include"), P("sr", "label=Outdoor")]),
+    rec(3, ["Scopus"], [P("sr", "ta=include"), P("sr", "rq=RQ1"), P("sr", "rq=RQ9")]),
+    rec(4, ["Scopus"], [P("sr", "dup"), P("sr", "rq=RQ2")]),
+  ];
+  config.sources.Scopus = { type: "database", reported: null, date: "", query: "" };
+  assert.equal(C.syncLabels(config, recs), true);
+  assert.deepEqual(config.labels, ["Datasets", "Indoor navigation", "Outdoor"]);
+  assert.equal(C.syncLabels(config, recs), false);
+
+  // summary: included = full-text include; removed records are left out
+  const sum = C.labelSummary(recs, config);
+  assert.equal(sum.included, 2);
+  assert.deepEqual(sum.rqs.map((x) => [x.id, x.all, x.included]), [["RQ1", 2, 1], ["RQ2", 0, 0]]);
+  assert.deepEqual(sum.labels.map((x) => [x.name, x.all, x.included]), [["Datasets", 1, 1], ["Indoor navigation", 0, 0], ["Outdoor", 1, 1]]);
+  assert.equal(sum.includedWithoutRQ, 1, "record 2 is included but answers no research question");
+  assert.deepEqual(sum.unknownRQs, ["RQ9"]);
+  assert.deepEqual(C.computeFlow(recs, config).labels, sum, "the flow carries the summary");
+  assert.match(C.renderReviewNote(config, C.computeFlow(recs, config)), /Answering no research question: 1 of 2/);
+  assert.match(C.protocolMarkdown(config), /## Labels \(not part of the registered protocol\)\n\n- Datasets/);
+
+  // CSV carries both
+  const csv = C.decisionsCSV(recs.slice(0, 1), config).split("\r\n");
+  assert.ok(csv[0].endsWith(",research_questions,labels"));
+  assert.ok(csv[1].endsWith(",RQ1,Datasets"), csv[1]);
+});

@@ -18,7 +18,7 @@ const STEPS = [
 ];
 
 const newView = () => ({
-  filter: "undecided", reason: null, keyword: null, source: null, query: "", sort: "title",
+  filter: "undecided", reason: null, keyword: null, source: null, tag: null, query: "", sort: "title",
   current: null, order: [], limit: 500, autoAdvance: true, picker: null,
 });
 
@@ -270,6 +270,7 @@ async function reload(render = true) {
   S.byId = new Map(S.records.map((r) => [r.id, r]));
   S.scopeCollectionIDs = scopeCollectionIDs();
   if (syncSources()) scheduleSave();
+  if (Core.syncLabels(S.config, S.records)) scheduleSave();
   for (const st of ["ta", "ft"]) {
     S.view[st].order = [];
     S.view[st].picker = null;
@@ -736,6 +737,7 @@ function renderProtocol(main) {
   page.append(h("div", { class: "grid2", style: "margin-bottom:16px" },
     card("Inclusion criteria", null, [h("p", { class: "hint" }, "Cited when you include a record (pick every one it meets)."), listEditor("IC", editable, usage)], { cls: "accent-inc" }),
     card("Exclusion criteria", null, [h("p", { class: "hint" }, "Cited when you exclude. The first one picked is the primary reason in the PRISMA diagram."), listEditor("EC", editable, usage)], { cls: "accent-exc" })));
+  page.append(labelsCard());
 
   if (!registered) {
     page.append(draftRegistrationCard());
@@ -759,6 +761,162 @@ function renderProtocol(main) {
   }
   main.append(page);
   autosizeAll(page);
+}
+
+// ---------------------------------------------------------------------- labels
+
+const sameLabel = (a, b) => a.toLowerCase() === b.toLowerCase();
+
+function recordsWithLabel(name) {
+  return S.records.filter((r) => r.decision.labels.some((x) => sameLabel(x, name)));
+}
+
+/** Add a label to the review's list. Returns the stored name (the existing one if only the case differs), or null. */
+function ensureLabel(name) {
+  const clean = Core.cleanLabel(name);
+  if (!clean) return null;
+  const hit = S.config.labels.find((x) => sameLabel(x, clean));
+  if (hit) return hit;
+  S.config.labels.push(clean);
+  scheduleSave();
+  return clean;
+}
+
+/** Labels card on the Protocol page. Labels sit outside the registration lock. */
+function labelsCard() {
+  const c = S.config;
+  const ed = S.editable;
+  const chips = c.labels.map((name) => {
+    const n = recordsWithLabel(name).length;
+    return h("span", { class: "lab-chip" }, icon("tag"), h("span", null, name),
+      h("span", { class: "lab-n", title: `${plural(n, "record")} carry this label` }, String(n)),
+      ed ? iconBtn("edit", "Rename label", () => renameLabel(name), { sm: true }) : null,
+      ed ? iconBtn("x", "Remove label", () => removeLabel(name), { sm: true }) : null);
+  });
+  const add = h("input", { type: "text", id: "proto-label-add", class: "lab-add", maxlength: "80", disabled: !ed, placeholder: "Add a label, e.g. Datasets, Indoor navigation, Field trials… then Enter" });
+  add.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter") return;
+    e.preventDefault();
+    const before = c.labels.length;
+    const name = ensureLabel(add.value);
+    if (!name) return;
+    if (c.labels.length === before) toast(`“${name}” already exists.`);
+    renderTab();
+    const again = $("proto-label-add");
+    if (again) again.focus();
+  });
+  return card("Labels", "tag", [
+    h("p", { class: "hint" }, "Optional topics to organise the papers, e.g. by method, setting or outcome. On each record you also mark which research questions it answers. Labels are not part of the registered protocol: add, rename or remove them at any time, here or while screening (press L)."),
+    c.labels.length ? h("div", { class: "lab-chips" }, chips) : null,
+    add,
+  ], { sub: "Organise papers · change any time" });
+}
+
+async function renameLabel(name) {
+  const inp = h("input", { type: "text", value: name, maxlength: "80" });
+  const n = recordsWithLabel(name).length;
+  const ok = await modal({
+    title: "Rename label",
+    body: [field("New name", inp), n ? h("p", { class: "hint" }, `${plural(n, "record")} will be retagged.`) : null],
+    confirmLabel: "Rename",
+    focus: inp,
+    validate: () => {
+      const v = Core.cleanLabel(inp.value);
+      if (!v) return "Enter a name.";
+      if (S.config.labels.some((x) => sameLabel(x, v) && !sameLabel(x, name))) return `“${v}” already exists.`;
+      return null;
+    },
+  });
+  if (!ok) return;
+  const to = Core.cleanLabel(inp.value);
+  if (to === name) return;
+  const ids = recordsWithLabel(name).map((r) => r.id);
+  if (ids.length && !(await decide(ids, { "label-": name, "label+": to }))) return;
+  S.config.labels = S.config.labels.map((x) => (x === name ? to : x));
+  for (const st of ["ta", "ft"]) if (S.view[st].tag === `label:${name}`) S.view[st].tag = `label:${to}`;
+  await saveNow();
+  renderTab();
+  toast(`Renamed to “${to}”${ids.length ? ` on ${plural(ids.length, "record")}` : ""}.`);
+}
+
+async function removeLabel(name) {
+  const ids = recordsWithLabel(name).map((r) => r.id);
+  if (ids.length) {
+    const ok = await modal({
+      title: `Remove the label “${name}”?`,
+      body: h("p", null, `It is on ${plural(ids.length, "record")}; the label tag is removed from them. Screening decisions are not affected.`),
+      confirmLabel: "Remove label",
+      danger: true,
+    });
+    if (!ok) return;
+    if (!(await decide(ids, { "label-": name }))) return;
+  }
+  S.config.labels = S.config.labels.filter((x) => x !== name);
+  for (const st of ["ta", "ft"]) if (S.view[st].tag === `label:${name}`) S.view[st].tag = null;
+  await saveNow();
+  renderTab();
+  toast(`Label “${name}” removed.`);
+}
+
+/** Tick or untick a research question or label on one record. */
+async function toggleRecordTag(stage, r, kind, value) {
+  const list = kind === "rq" ? r.decision.rqs : r.decision.labels;
+  const on = kind === "rq" ? list.includes(value) : list.some((x) => sameLabel(x, value));
+  if (!(await decide([r.id], { [`${kind}${on ? "-" : "+"}`]: value }))) return;
+  setStatus(`${truncate(r.title, 70)}: ${on ? "removed" : "added"} ${kind === "rq" ? value : `label “${value}”`}`);
+  refreshScreen(stage);
+}
+
+/** Research questions and labels of the current record, in the detail pane. */
+function tagBox(stage, r, ro) {
+  const c = S.config;
+  const d = r.decision;
+  const rqs = c.protocol.rqs.map((x) => {
+    const on = d.rqs.includes(x.id);
+    return h("button", {
+      type: "button", class: `tg rq${on ? " on" : ""}`, disabled: ro, title: `${x.id}: ${x.text}`,
+      onclick: () => toggleRecordTag(stage, r, "rq", x.id),
+    }, on ? icon("check") : null, h("b", null, x.id), h("span", { class: "tg-text" }, x.text));
+  });
+  const labels = c.labels.map((name) => {
+    const on = d.labels.some((x) => sameLabel(x, name));
+    return h("button", {
+      type: "button", class: `tg lab${on ? " on" : ""}`, disabled: ro,
+      onclick: () => toggleRecordTag(stage, r, "label", name),
+    }, icon(on ? "check" : "tag"), name);
+  });
+  const add = h("input", { type: "text", id: `label-add-${stage}`, class: "tg-add", maxlength: "80", disabled: ro, placeholder: "+ new label (L)" });
+  add.addEventListener("keydown", async (e) => {
+    if (e.key !== "Enter") return;
+    e.preventDefault();
+    const name = ensureLabel(add.value);
+    if (!name) return;
+    if (d.labels.some((x) => sameLabel(x, name))) refreshScreen(stage);
+    else await toggleRecordTag(stage, r, "label", name);
+    const again = $(`label-add-${stage}`);
+    if (again) again.focus();
+  });
+  return h("div", { class: "tagbox" },
+    h("div", { class: "tag-row" }, h("span", { class: "tag-head" }, "Answers"),
+      h("div", { class: "tag-items" }, rqs.length ? rqs : h("span", { class: "faint" }, "No research questions in the protocol."))),
+    h("div", { class: "tag-row" }, h("span", { class: "tag-head" }, "Labels"),
+      h("div", { class: "tag-items" }, labels, add)));
+}
+
+/** Does a record match a sidebar tag filter ("rq:RQ1", "rq:none", "label:<name>")? */
+function tagMatch(r, key) {
+  const i = key.indexOf(":");
+  const kind = key.slice(0, i);
+  const val = key.slice(i + 1);
+  if (kind === "rq") {
+    return val === "none" ? !r.decision.rqs.some((id) => Core.criterion(S.config, id)) : r.decision.rqs.includes(val);
+  }
+  return r.decision.labels.some((x) => sameLabel(x, val));
+}
+
+function tagFilterLabel(key) {
+  if (key === "rq:none") return "No research question";
+  return key.startsWith("rq:") ? key.slice(3) : `Label “${key.slice(6)}”`;
 }
 
 function insertDefaultCriteria() {
@@ -1150,6 +1308,7 @@ function stageList(stage) {
   if (v.filter !== "all" && v.filter !== "removed") recs = recs.filter((r) => decisionOf(stage, r) === v.filter);
   if (v.reason) recs = recs.filter((r) => r.decision[st.reasonsKey].includes(v.reason));
   if (v.source) recs = recs.filter((r) => Core.effectiveSources(r).includes(v.source));
+  if (v.tag) recs = recs.filter((r) => tagMatch(r, v.tag));
   if (v.keyword) {
     let re = null;
     try { re = termRegex(v.keyword); } catch (e) { re = null; }
@@ -1290,6 +1449,26 @@ function renderSidebar(stage) {
     h("div", { class: "side-sub" }, "Inclusion criteria"), c.protocol.include.map((x) => rfacet(x, "include")),
     h("div", { class: "side-sub" }, "Exclusion criteria"), c.protocol.exclude.map((x) => rfacet(x, "exclude"))));
 
+  const tfacet = (key, kids, cnt, title) => h("button", {
+    type: "button", class: `facet${v.tag === key ? " active" : ""}`, title,
+    onclick: () => {
+      v.tag = v.tag === key ? null : key;
+      // labels mostly sit on records already decided: show every decision rather than an empty "Undecided" list
+      if (v.tag && v.filter === "undecided") v.filter = "all";
+      refilter(stage);
+    },
+  }, kids, h("span", { class: "facet-n" }, String(cnt)));
+  const tagCount = (key) => recs.filter((r) => tagMatch(r, key)).length;
+  side.append(h("div", { class: "side-block" },
+    h("div", { class: "side-title" }, "Research questions", h("span", { class: "grow" }), iconBtn("book", "Open the protocol", () => switchTab("protocol"), { sm: true })),
+    c.protocol.rqs.map((x) => tfacet(`rq:${x.id}`, [h("span", { class: "code rq" }, x.id), h("span", { class: "facet-label wrap" }, x.text)], tagCount(`rq:${x.id}`), "Show records marked with this research question")),
+    tfacet("rq:none", [h("span", { class: "code none" }, "—"), h("span", { class: "facet-label" }, "None marked yet")], tagCount("rq:none"), "Records not marked with any research question")));
+  side.append(h("div", { class: "side-block" },
+    h("div", { class: "side-title" }, "Labels"),
+    c.labels.length
+      ? c.labels.map((name) => tfacet(`label:${name}`, [icon("tag"), h("span", { class: "facet-label" }, name)], tagCount(`label:${name}`), `Show records labelled “${name}”`))
+      : h("div", { class: "hint", style: "padding:0 6px" }, "No labels yet. Add them in the protocol, or type one on a record (L).")));
+
   const srcCounts = new Map();
   for (const r of recs) for (const s of Core.effectiveSources(r)) srcCounts.set(s, (srcCounts.get(s) || 0) + 1);
   if (srcCounts.size > 1) {
@@ -1317,9 +1496,6 @@ function renderSidebar(stage) {
 
   side.append(keywordBlock(stage));
 
-  side.append(h("div", { class: "side-block" },
-    h("div", { class: "side-title" }, "Research questions", h("span", { class: "grow" }), iconBtn("book", "Open the protocol", () => switchTab("protocol"), { sm: true })),
-    h("ul", { class: "rq-list" }, c.protocol.rqs.map((x) => h("li", null, h("b", null, x.id), h("span", null, x.text))))));
 
   side.append(guidanceSideBlock(stage));
 
@@ -1378,7 +1554,8 @@ function renderListMeta(stage) {
     h("span", null, plural(v.order.length, "record")),
     v.reason ? chip(`Reason ${v.reason}`, () => { v.reason = null; refilter(stage); }) : null,
     v.keyword ? chip(`Keyword “${v.keyword}”`, () => { v.keyword = null; refilter(stage); }) : null,
-    v.source ? chip(v.source, () => { v.source = null; refilter(stage); }) : null);
+    v.source ? chip(v.source, () => { v.source = null; refilter(stage); }) : null,
+    v.tag ? chip(tagFilterLabel(v.tag), () => { v.tag = null; refilter(stage); }) : null);
 }
 
 function firstAuthor(r) {
@@ -1398,11 +1575,22 @@ function recRow(stage, r) {
     h("span", { class: `stripe ${rm ? "" : dec || ""}` }),
     h("div", { class: "rec-body" },
       h("div", { class: "rec-title" }, r.title || "(untitled)"),
-      h("div", { class: "rec-meta" }, [firstAuthor(r), r.year, r.venue].filter(Boolean).join(" · "))),
+      h("div", { class: "rec-meta" }, [firstAuthor(r), r.year, r.venue].filter(Boolean).join(" · ")),
+      recTags(r)),
     h("div", { class: "rec-side" },
       rm ? h("span", { class: "tag-dec removed" }, REMOVED_LABEL[rm])
         : dec ? h("span", { class: `tag-dec ${dec}${problem ? " problem" : ""}`, title: problem ? problemText(problem) : null }, DEC[dec].past) : null,
       reasons.length && !rm ? h("span", { class: "codes", title: reasons.map((id) => Core.reasonLabel(S.config, id)).join("\n") }, reasons.join(" ")) : null));
+}
+
+function recTags(r) {
+  const d = r.decision;
+  if (!d.rqs.length && !d.labels.length) return null;
+  const rqTitle = (id) => { const x = Core.criterion(S.config, id); return x ? `${x.id}: ${x.text}` : `${id} (not in the protocol)`; };
+  return h("div", { class: "rec-tags" },
+    d.rqs.map((id) => h("span", { class: "mini rq", title: rqTitle(id) }, id)),
+    d.labels.slice(0, 3).map((x) => h("span", { class: "mini lab" }, x)),
+    d.labels.length > 3 ? h("span", { class: "mini more", title: d.labels.slice(3).join(", ") }, `+${d.labels.length - 3}`) : null);
 }
 
 function renderList(stage) {
@@ -1412,7 +1600,7 @@ function renderList(stage) {
   clear(list);
   renderListMeta(stage);
   if (!v.order.length) {
-    const done = v.filter === "undecided" && !v.query && !v.reason && !v.keyword && !v.source;
+    const done = v.filter === "undecided" && !v.query && !v.reason && !v.keyword && !v.source && !v.tag;
     list.append(h("div", { class: "empty" }, icon(done ? "check" : "search"),
       h("b", null, done ? "Nothing left to decide here" : "No records match"),
       h("div", null, done ? "Pick another decision filter on the left to review what you decided." : "Clear a filter or change the search.")));
@@ -1666,6 +1854,7 @@ function renderDetail(stage) {
       r.doi ? h("button", { type: "button", class: "chip", title: "Open DOI", onclick: () => Zotero.launchURL(`https://doi.org/${r.doi}`) }, icon("external"), `DOI ${r.doi}`) : null,
       r.pmid ? h("span", { class: "chip" }, `PMID ${r.pmid}`) : null,
       h("button", { type: "button", class: "chip", onclick: () => showInZotero(r.id) }, icon("zotero"), "Show in Zotero")),
+    tagBox(stage, r, ro),
     stage === "ft" ? fullTextBlock(stage, r) : null,
     h("div", { class: "section-label" }, "Abstract"),
     r.abstract ? h("div", { class: "abstract" }, highlighted(r.abstract)) : h("p", { class: "faint" }, "No abstract in Zotero."));
@@ -1875,7 +2064,8 @@ function renderReport(main) {
       }))), { bodyStyle: "padding:6px 0" }),
       h("div", null,
         card("Full-text exclusions by primary reason", "x", reasonTable(ftRows, "None yet."), { bodyStyle: "padding:6px 0" }),
-        card("Title/abstract exclusions by primary reason", "x", reasonTable(m.taExcludedReasons || [], "None yet."), { bodyStyle: "padding:6px 0" }))));
+        card("Title/abstract exclusions by primary reason", "x", reasonTable(m.taExcludedReasons || [], "None yet."), { bodyStyle: "padding:6px 0" }))),
+    labelReportCard(flow.labels));
 
   const status = flow.complete
     ? callout("ok", "check", "Pipeline complete", "Every record has a final decision with a reason. The diagram is final.")
@@ -1904,6 +2094,28 @@ function renderReport(main) {
 
 // ====================================================================== keyboard
 
+/** Report: included reports per research question and label. */
+function labelReportCard(ls) {
+  const row = (head, text, x) => h("tr", null,
+    h("td", null, head, " ", h("span", null, text)),
+    h("td", { class: "num" }, String(x.included)),
+    h("td", { class: "num muted" }, String(x.all)));
+  const note = !ls.included
+    ? "No included reports yet. Counts fill in as you include records at full text."
+    : ls.includedWithoutRQ
+      ? `${ls.includedWithoutRQ} of ${ls.included} included reports are not marked with any research question.`
+      : "Every included report is marked with at least one research question.";
+  return card("Included reports by research question and label", "tag", [
+    h("table", { class: "data" },
+      h("thead", null, h("tr", null, h("th", null, ""), h("th", { class: "num", title: "Full-text includes" }, "Included"), h("th", { class: "num", title: "Every record carrying it, any decision" }, "All marked"))),
+      h("tbody", null,
+        ls.rqs.map((x) => row(h("b", { class: "code-rq" }, x.id), x.text, x)),
+        ls.labels.map((x) => row(icon("tag"), x.name, x)))),
+    h("p", { class: `hint${ls.included && ls.includedWithoutRQ ? " warn-text" : ""}`, style: "padding:8px 18px 0" }, note),
+    ls.unknownRQs.length ? h("p", { class: "hint", style: "padding:4px 18px 0" }, `Tags point at research questions not in the protocol: ${ls.unknownRQs.join(", ")}.`) : null,
+  ], { bodyStyle: "padding:6px 0 12px" });
+}
+
 function showShortcuts() {
   const row = (keys, what) => h("tr", null, h("td", null, keys.map((k) => h("kbd", null, k))), h("td", null, what));
   modal({
@@ -1922,6 +2134,7 @@ function showShortcuts() {
       row(["J"], "Next record (also ↓)"),
       row(["K"], "Previous record (also ↑)"),
       row(["O"], "Open the PDF (full text)"),
+      row(["L"], "Type a label for the current record"),
       row(["/"], "Search the list"),
       row(["Ctrl", "Z"], "Undo the last decision"),
       row(["Ctrl", "1–6"], "Go to step 1–6"),
@@ -1993,6 +2206,9 @@ function onKey(e) {
   else if (k === "k" || k === "ArrowUp") move(stage, -1);
   else if (k === "o" && stage === "ft") {
     if (v.current != null) openFile(v.current);
+  } else if (k === "l") {
+    const inp = $(`label-add-${stage}`);
+    if (inp && !inp.disabled) inp.focus();
   } else if (k === "/") {
     const s = $(`search-${stage}`);
     if (s) s.focus();

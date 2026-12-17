@@ -267,11 +267,59 @@ async function run() {
   await Zotero.Promise.delay(300);
   const ftCount = rw.document.querySelectorAll("#list-ft .rec").length;
   ok("FT list (all) has 4 reports", ftCount === 4, ftCount);
+
+  // labels: mark A as answering RQ1 and give it a new label typed on the record
+  const tagsOf = (it) => it.getTags().map((t) => t.tag);
+  rw.document.querySelector(`#list-ft .rec[data-id="${I.A.id}"]`).click();
+  await Zotero.Promise.delay(300);
+  rw.document.querySelector("#detail-ft .tg.rq").click();
+  await waitFor(() => tagsOf(I.A).includes("prisma:st:rq=RQ1"), 5000, "RQ toggle");
+  ok("RQ toggle on a record writes prisma:st:rq=RQ1", true);
+  press("l");
+  await Zotero.Promise.delay(100);
+  const labIn = rw.document.activeElement;
+  ok("'l' focuses the label field of the current record", labIn && labIn.id === "label-add-ft", labIn && labIn.id);
+  labIn.value = "  Field   trials ";
+  labIn.dispatchEvent(new rw.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  await waitFor(() => tagsOf(I.A).includes("prisma:st:label=Field trials"), 5000, "label typed on record");
+  ok("typed label is created and applied (prisma:st:label=Field trials)", true);
+  await Zotero.Promise.delay(300);
+  ok("list row shows the RQ and label", rw.document.querySelector(`#list-ft .rec[data-id="${I.A.id}"] .rec-tags`)?.textContent === "RQ1Field trials",
+    rw.document.querySelector(`#list-ft .rec[data-id="${I.A.id}"] .rec-tags`)?.textContent);
+  const labFacet = [...rw.document.querySelectorAll("#side-ft .facet")].find((b) => b.querySelector(".facet-label")?.textContent === "Field trials");
+  ok("sidebar lists the label with its count", !!labFacet && labFacet.querySelector(".facet-n").textContent === "1");
+  labFacet.click();
+  await Zotero.Promise.delay(300);
+  const labRows = [...rw.document.querySelectorAll("#list-ft .rec")].map((n) => Number(n.dataset.id));
+  ok("label filter shows only the labelled record", labRows.length === 1 && labRows[0] === I.A.id, labRows);
+  rw.document.querySelector("#meta-ft .fchip button").click();
+  await Zotero.Promise.delay(300);
   // external change -> notifier refresh: mark I (citation) excluded with reason key 2 via menu-equivalent call
   await A.applyFields([I.I.id], "st", { ft: "exclude", "ft-reason": "EC2" });
   await Zotero.Promise.delay(800);
   R.pipelineAfterExternal = rw.document.getElementById("pipeline").textContent;
   ok("window picks up external tag change via notifier", /included 1 studies/.test(R.pipelineAfterExternal), R.pipelineAfterExternal);
+
+  // report: included reports per RQ and label (I was just excluded, so A is the only included report)
+  step("report");
+  await Zotero.Promise.delay(400);
+  const labCard = [...rw.document.querySelectorAll(".card")].find((c) => /Included reports by research question and label/.test(c.querySelector("h3")?.textContent || ""));
+  const labCells = labCard ? [...labCard.querySelectorAll("tbody tr")].map((tr) => [...tr.children].map((td) => td.textContent.trim()).join("|")) : [];
+  ok("report counts included reports per RQ and label", labCells.join(" / ") === "RQ1 Does it work?|1|1 / Field trials|1|1", labCells);
+  ok("report says every included report answers an RQ", /Every included report is marked/.test(labCard?.textContent || ""));
+
+  // protocol: the label card renames the label on every record
+  step("protocol");
+  await Zotero.Promise.delay(300);
+  const chip = [...rw.document.querySelectorAll(".lab-chip")].find((c) => /Field trials/.test(c.textContent));
+  ok("protocol shows the label with its record count", !!chip && chip.querySelector(".lab-n").textContent === "1");
+  chip.querySelector('button[title="Rename label"]').click();
+  await Zotero.Promise.delay(200);
+  const renameIn = rw.document.querySelector(".modal input");
+  renameIn.value = "Field studies";
+  [...rw.document.querySelectorAll(".modal .btn")].find((b) => b.textContent === "Rename").click();
+  await waitFor(() => tagsOf(I.A).includes("prisma:st:label=Field studies"), 5000, "label rename");
+  ok("renaming a label retags its records", !tagsOf(I.A).includes("prisma:st:label=Field trials"), tagsOf(I.A));
 
   // PNG rasterisation path
   try {
@@ -283,6 +331,9 @@ async function run() {
 
   rw.close();
   await Zotero.Promise.delay(300);
+  const labelled = await A.findReview(libraryID, root.key);
+  ok("labels saved in the review note", labelled.review && labelled.review.config.labels.join() === "Field studies" && /Included reports by research question and label/.test(labelled.review.note.getNote()),
+    labelled.review && labelled.review.config.labels);
 
   // a review whose protocol is not registered keeps screening locked
   const locked = new Zotero.Collection();

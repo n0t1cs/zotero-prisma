@@ -76,6 +76,7 @@ const ICONS = {
   minus: "M5 10h10",
   flow: "M7 3h6v4H7z M3 13h6v4H3z M11 13h6v4h-6z M10 7v3 M6 13v-3h8v3",
   zotero: "M5 4.5h10L5 15.5h10",
+  tag: "M3 3.5h6.5l7.5 7.5-6 6-7.5-7.5z M6.8 6.8h.01",
   shield: "M10 2.5l6 2.5v4.5c0 4-2.6 6.8-6 8-3.4-1.2-6-4-6-8V5z M7.3 10l2 2 3.5-4",
 };
 

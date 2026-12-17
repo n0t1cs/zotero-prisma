@@ -37,6 +37,10 @@
   /** Protocol lists: ID prefix -> key in config.protocol. */
   const PROTOCOL_LISTS = { RQ: "rqs", IC: "include", EC: "exclude" };
   const REASON_ID = /^(?:IC|EC)\d+$/;
+  const RQ_ID = /^RQ\d+$/;
+  /** Multi-valued fields: an item can carry several rq= and label= tags. */
+  const MULTI_KEYS = ["rq", "label"];
+  const MAX_LABEL_LEN = 80;
 
   const DEFAULT_FT_REASONS = [
     "Wrong population",
@@ -147,7 +151,7 @@
     return {
       dup: false, auto: false, removed: false,
       ta: null, taReason: null, taReasons: [], ft: null, ftReason: null, ftReasons: [], study: null,
-      src: [], conflicts: [],
+      src: [], rqs: [], labels: [], conflicts: [],
     };
   }
 
@@ -165,6 +169,8 @@
       const k = body.slice(0, eq);
       const v = body.slice(eq + 1);
       if (k === "src") { if (v) d.src.push(v); continue; }
+      if (k === "rq") { if (RQ_ID.test(v) && !d.rqs.includes(v)) d.rqs.push(v); continue; }
+      if (k === "label") { const name = cleanValue(v); if (name && !d.labels.includes(name)) d.labels.push(name); continue; }
       if (!SINGLE_KEYS.includes(k)) continue;
       if (k === "ta" && !TA_VALUES.includes(v)) continue;
       if (k === "ft" && !FT_VALUES.includes(v)) continue;
@@ -229,6 +235,81 @@
       if (c.kind !== kind) return "wrong-kind";
     }
     return null;
+  }
+
+  // ---------------------------------------------------------------- labels
+
+  /** A label name as stored: single spaces, trimmed, at most 80 characters. */
+  function cleanLabel(name) {
+    return cleanValue(name).slice(0, MAX_LABEL_LEN).trim();
+  }
+
+  /** Normalise a list of label names: cleaned, no empties, no case-insensitive duplicates. */
+  function normalizeLabels(list) {
+    const seen = new Set();
+    const out = [];
+    for (const x of Array.isArray(list) ? list : []) {
+      const name = cleanLabel(x);
+      if (!name || seen.has(name.toLowerCase())) continue;
+      seen.add(name.toLowerCase());
+      out.push(name);
+    }
+    return out;
+  }
+
+  /** Add labels found on records (e.g. tagged in Zotero) to config.labels. Returns true if it changed. */
+  function syncLabels(config, records) {
+    const known = new Set((config.labels || (config.labels = [])).map((x) => x.toLowerCase()));
+    let changed = false;
+    for (const rec of records) {
+      for (const name of rec.decision.labels) {
+        if (known.has(name.toLowerCase())) continue;
+        known.add(name.toLowerCase());
+        config.labels.push(name);
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  /** Report counts in the final set: not removed, in full-text screening, full-text include. */
+  function isIncludedReport(rec, config) {
+    return rec.decision.ft === "include" && inFTStage(rec, config);
+  }
+
+  /**
+   * How papers are spread over research questions and labels: for each, all records carrying it and
+   * the included reports carrying it. Also included reports that answer no research question, and
+   * RQ tags that point at no research question in the protocol.
+   */
+  function labelSummary(records, config) {
+    const rqs = config.protocol.rqs.map((x) => ({ id: x.id, text: x.text, all: 0, included: 0 }));
+    const labels = (config.labels || []).map((name) => ({ name, all: 0, included: 0 }));
+    const rqById = new Map(rqs.map((x) => [x.id, x]));
+    const labelByName = new Map(labels.map((x) => [x.name.toLowerCase(), x]));
+    const unknownRQs = new Set();
+    let includedWithoutRQ = 0;
+    let included = 0;
+    for (const rec of records) {
+      const d = rec.decision;
+      if (removedAs(d)) continue;
+      const inc = isIncludedReport(rec, config);
+      if (inc) included++;
+      if (inc && !d.rqs.some((id) => rqById.has(id))) includedWithoutRQ++;
+      for (const id of d.rqs) {
+        const x = rqById.get(id);
+        if (!x) { unknownRQs.add(id); continue; }
+        x.all++;
+        if (inc) x.included++;
+      }
+      for (const name of d.labels) {
+        const x = labelByName.get(name.toLowerCase());
+        if (!x) continue;
+        x.all++;
+        if (inc) x.included++;
+      }
+    }
+    return { rqs, labels, included, includedWithoutRQ, unknownRQs: [...unknownRQs].sort() };
   }
 
   // ---------------------------------------------------------------- protocol
@@ -363,6 +444,31 @@
       const want = new Set((value || []).map(cleanValue).filter(Boolean).map((v) => truncateTag(`${p}src=${v}`)));
       for (const t of tagNames) if (t.startsWith(`${p}src=`) && !want.has(t)) remove.push(t);
       for (const t of want) if (!tagNames.includes(t)) add.push(t);
+      return { remove, add };
+    }
+    // rq / label: "rq" sets the whole list, "rq+" adds one value, "rq-" removes one value
+    const multi = /^(rq|label)([+-]?)$/.exec(field);
+    if (multi) {
+      const key = multi[1];
+      const head = `${p}${key}=`;
+      const norm = (x) => (key === "label" ? cleanLabel(x) : cleanValue(x));
+      // labels match regardless of letter case, research question IDs exactly
+      const same = (a, b) => (key === "label" ? a.toLowerCase() === b.toLowerCase() : a === b);
+      const tag = (x) => truncateTag(head + x);
+      const current = tagNames.filter((t) => t.startsWith(head));
+      const has = (v) => current.some((t) => same(norm(t.slice(head.length)), v));
+      if (key === "rq") for (const x of [].concat(value || [])) if (!RQ_ID.test(cleanValue(x))) throw new Error(`Invalid research question ID: ${x}`);
+      if (multi[2] === "+") {
+        const v = norm(value);
+        if (v && !has(v)) add.push(tag(v));
+      } else if (multi[2] === "-") {
+        const v = norm(value);
+        for (const t of current) if (same(norm(t.slice(head.length)), v)) remove.push(t);
+      } else {
+        const want = [].concat(value || []).map(norm).filter(Boolean);
+        for (const t of current) if (!want.some((v) => same(norm(t.slice(head.length)), v))) remove.push(t);
+        for (const v of want) if (!has(v) && !add.some((t) => same(t.slice(head.length), v))) add.push(tag(v));
+      }
       return { remove, add };
     }
     if (!SINGLE_KEYS.includes(field)) throw new Error(`Unknown PRISMA field: ${field}`);
@@ -762,7 +868,7 @@
 
     const complete = isRegistered(config) && !main.taUndecided && !main.taMaybe && !ftOpen
       && !ftExcludeNoReason && !reasonIssues.missing && !reasonIssues.unknown && !reasonIssues["wrong-kind"];
-    return { main, other, included, warnings, complete, reasonIssues, totalRecords: records.length };
+    return { main, other, included, warnings, complete, reasonIssues, labels: labelSummary(records, config), totalRecords: records.length };
   }
 
   // ---------------------------------------------------------------- exports
@@ -776,7 +882,8 @@
   /** rows: [{ key, title, creators, year, venue, doi, sources, decision, origin }] */
   function decisionsCSV(rows, config) {
     const head = ["zotero_key", "title", "authors", "year", "venue", "doi", "sources", "origin",
-      "removed_before_screening", "ta_decision", "ta_reason", "ta_reason_text", "ft_decision", "ft_reason", "ft_reason_text", "study_id"];
+      "removed_before_screening", "ta_decision", "ta_reason", "ta_reason_text", "ft_decision", "ft_reason", "ft_reason_text", "study_id",
+      "research_questions", "labels"];
     const labels = (list) => list.map((id) => reasonLabel(config, id)).join("; ");
     const lines = [head.join(",")];
     for (const r of rows) {
@@ -786,6 +893,7 @@
         effectiveSources(r).join("; "), classify(r, config).origin,
         removedAs(d) || "", d.ta || "", d.taReasons.join(", "), labels(d.taReasons),
         d.ft || "", d.ftReasons.join(", "), labels(d.ftReasons), d.study || "",
+        d.rqs.join(", "), d.labels.join("; "),
       ].map(csvCell).join(","));
     }
     return lines.join("\r\n") + "\r\n";
@@ -818,6 +926,7 @@
       sources: {},
       protocol: defaultProtocol(),
       highlight: { include: [], exclude: [] },
+      labels: [],
       created: now,
       modified: now,
     };
@@ -850,6 +959,7 @@
       include: Array.isArray(hl.include) ? hl.include.map(cleanValue).filter(Boolean) : [],
       exclude: Array.isArray(hl.exclude) ? hl.exclude.map(cleanValue).filter(Boolean) : [],
     };
+    out.labels = normalizeLabels(c.labels);
     return out;
   }
 
@@ -894,6 +1004,7 @@
       list("Research questions", p.rqs);
       list("Inclusion criteria", p.include);
       list("Exclusion criteria", p.exclude);
+      if ((config.labels || []).length) parts.push(`<h3>Labels</h3><p>${config.labels.map(escapeHTML).join(" · ")}</p>`);
       if (p.amendments.length) {
         parts.push("<h3>Amendments</h3><ul>");
         for (const a of p.amendments) {
@@ -909,6 +1020,14 @@
       if (flow.main.excludedReasons.length) {
         parts.push("<h3>Full-text exclusion reasons</h3><ul>");
         for (const r of flow.main.excludedReasons) parts.push(`<li>${escapeHTML(r.reason)}: ${r.n}</li>`);
+        parts.push("</ul>");
+      }
+      const ls = flow.labels;
+      if (ls && (ls.rqs.length || ls.labels.length)) {
+        parts.push("<h3>Included reports by research question and label</h3><ul>");
+        for (const x of ls.rqs) parts.push(`<li><b>${escapeHTML(x.id)}</b> ${escapeHTML(x.text)}: ${x.included}</li>`);
+        for (const x of ls.labels) parts.push(`<li>${escapeHTML(x.name)}: ${x.included}</li>`);
+        if (ls.included) parts.push(`<li>Answering no research question: ${ls.includedWithoutRQ} of ${ls.included}</li>`);
         parts.push("</ul>");
       }
     }
@@ -943,6 +1062,7 @@
     list("Research questions", p.rqs);
     list("Inclusion criteria", p.include);
     list("Exclusion criteria", p.exclude);
+    if ((config.labels || []).length) L.push("## Labels (not part of the registered protocol)", "", ...config.labels.map((x) => `- ${x}`), "");
     if (p.amendments.length) {
       L.push("## Amendments", "", ...p.amendments.map((a) => `- ${a.at.slice(0, 10)}: ${a.note}${a.changes.length ? ` (${a.changes.join(", ")})` : ""}`), "");
     }
@@ -951,12 +1071,13 @@
 
   return {
     TAG_ROOT, NOTE_MARKER, SOURCE_TYPES, SOURCE_MODES, MAIN_TYPES, TA_VALUES, FT_VALUES, FLAGS, UNASSIGNED, NO_REASON,
-    DEFAULT_FT_REASONS, PROTOCOL_LISTS, DEFAULT_CRITERIA, PRISMA_LINKS, STEP_GUIDANCE,
+    DEFAULT_FT_REASONS, PROTOCOL_LISTS, DEFAULT_CRITERIA, PRISMA_LINKS, STEP_GUIDANCE, MULTI_KEYS,
     reasonList, reasonValue, criterion, reasonLabel, reasonKind, reasonProblem,
     emptyProtocol, defaultProtocol, addDefaultCriteria, unchangedDefaults, normalizeProtocol, nextProtocolId, renumberDraft, isRegistered, protocolProblems, protocolDiff, protocolMarkdown,
     tagPrefix, isValidCode, slugCode, parseDecision, emptyDecision, tagEdits, columnStatus,
     normDOI, extractPMID, extractDOIFromExtra, normTitle, parseYear,
     findDuplicateGroups,
+    cleanLabel, normalizeLabels, syncLabels, isIncludedReport, labelSummary,
     sourceType, guessSourceType, effectiveSources, syncSources, classify, removedAs, inTAStage, inFTStage, computeFlow,
     decisionsCSV, csvCell,
     escapeHTML, unescapeHTML, defaultConfig, normalizeConfig, renderReviewNote, parseReviewNote, flowSummaryLines,
